@@ -1,6 +1,6 @@
 # learnloop
 
-A learning pipeline that runs in any coding agent: pi, Codex CLI, opencode, Claude Code. It is Matt Pocock's [`teach`](https://github.com/mattpocock/skills) skill plus ten things `teach` leaves to the model's judgement or memory:
+A learning pipeline that runs in any coding agent: pi, Codex CLI, opencode, Claude Code. It is Matt Pocock's [`teach`](https://github.com/mattpocock/skills) skill plus the following things `teach` leaves to the model's judgement or memory:
 
 | Addition | What it does | Owned by |
 |---|---|---|
@@ -11,6 +11,10 @@ A learning pipeline that runs in any coding agent: pi, Codex CLI, opencode, Clau
 | Session memory | Journals events as they happen and rebuilds a briefing from files, so compaction or a crashed session loses nothing | `learnloop resume`, `start`, `hint`, `log` |
 | Independent grading | A fresh, isolated model process judges the learner's verbatim answer against a rubric fixed before they answered, so the teacher does not grade its own lesson | `learnloop submit`, `grade`, `config` |
 | Competency map | Lays out what the mission requires and in what order, finds where the learner already is (placement), and says what is ready to teach | `learnloop plan`, `requires`, `assume`, `next`, `map` |
+| Targets and graduation | One target per thing the learner wants to be able to do, graduated one at a time against evidence, with an optional capstone task | `learnloop target`, `graduate` |
+| Learner context | Facts the learner stated, so lessons assert nothing about the learner that is not recorded | `learnloop context`, `lint` |
+| Prepared lessons | A lesson and its prompts written ahead and delivered later | `learnloop prepare`, `add` |
+| Stage | The session stage derived from the workspace, so every runtime starts in the same place | `learnloop stage`, `resume` |
 | Lesson linter | Checks each lesson for citations, source references that resolve, verbatim quotations, filler phrases, working links, equal-length quiz options and recognition-only prompts. `--verify` has the grader check that each claim the agent authored is supported by the paragraph it cites | `learnloop lint` |
 | Source tiers and lesson modes | Labels each source `official`, `canonical`, `practitioner` or `unvetted`, and holds lessons to a mode: a guide to a qualifying source, or an authored lesson with a stated gap | `learnloop source`, `ingest`, `lint` |
 | Outcome statistics | Delayed retention, transfer and first-attempt pass rates, hints, time to independence and items that need attention, all computed from recorded evidence | `learnloop stats` |
@@ -45,7 +49,8 @@ Then ask to learn something and name the skill: `/skill:learnloop` in pi, `$lear
 You can run the CLI yourself at any time:
 
 ```bash
-learnloop resume     # where things stand
+learnloop resume     # where things stand, starting with the stage
+learnloop stage      # cold-start, review, continue, graduate or maintain, and why
 learnloop due        # what to review today
 learnloop status     # level and next review per item, plus a progress line
 learnloop next       # what to teach next: repair, ready, blocked
@@ -53,6 +58,10 @@ learnloop map        # the competency map in prerequisite order (--mermaid for a
 learnloop lint       # check lessons (--verify: does each cited paragraph support its claim?)
 learnloop source list  # ingested sources with their tiers (source tier <slug> <tier> --reason "..")
 learnloop stats      # retention, transfer, hints, items needing attention
+learnloop target list   # graduation targets with status and counts (target add, link, show, remove)
+learnloop graduate      # report on every target; `graduate <id>` graduates a ready one
+learnloop context list  # facts the learner stated (context add "<fact>", context remove <n>)
+learnloop placement skip --reason ".."  # record that placement is not being run
 ```
 
 The agent proposes the map from the mission and registers it; the CLI stores it and works out what is ready:
@@ -63,6 +72,9 @@ learnloop plan closures --title "Closures" --requires basics
 learnloop assume basics --reason "stated 5 years of JS"   # known without evidence
 learnloop add closures --lesson lessons/0001-closures.html --q ".." --a ".."  # converts a planned item
 learnloop requires closures --add scope --remove basics
+learnloop prepare closures --lesson lessons/0001-closures.html --q ".." --a ".."  # lesson written ahead, still planned
+learnloop target add ship-it --title "Ship the site" --items basics,closures --capstone deploy-it
+learnloop graduate ship-it                                # when `learnloop graduate` says it is ready
 ```
 
 ## Guide lessons and authored lessons
@@ -102,7 +114,10 @@ lessons/  reference/  assets/  learning-records/    from teach
 AGENTS.md            tells any agent how to start a session
 state/items.json     items, prerequisites, retrieval prompts, evidence, schedule, open attempts (CLI-owned)
 state/journal.jsonl  append-only log of what happened, read by `resume` (CLI-owned)
-state/config.json    optional, holds the grader command (`learnloop config`)
+state/config.json    optional, holds the grader command (`learnloop config`) and a skipped placement
+state/targets.json   optional, graduation targets and their links (`learnloop target`)
+state/context.json   optional, facts the learner stated (`learnloop context`)
+graduations/         one report per graduated target
 sources/             ingested source text with numbered paragraphs, front matter holds the tier
 export/              Obsidian notes and anki.tsv
 ```
@@ -139,6 +154,10 @@ tests/                          python3 -m unittest discover -s tests
 - `requires` and `plan` refuse unknown ids, self reference and cycles.
 - A cold attempt on a planned item is placement. It leaves the map only when the result would be `independent` under the usual hint and grader rules; a failed attempt keeps its evidence and does not count against the item.
 - `assume` is only for planned items. An assumed item is never reported as mastered.
+- A target links items, a required level (`independent` or `mastered`) and an optional capstone item. It is `open` until every linked item meets the level, none is `DECAYED` and the capstone is `independent` or `mastered`; then `ready`; `graduate <id>` makes it `graduated` and writes `graduations/<id>.md`. A graduated target never reverts: items that fall below the level are reported as slipped.
+- `prepare` stores a lesson and prompts on a planned item without changing its level. `add` uses them when no `--lesson` or `--q` is given and then removes them.
+- Every `section.example` in a lesson declares `data-scenario`. `learner` needs `data-context` ids that exist in `state/context.json`, `source` needs a `sources/<slug>.md ¶N` reference, and `hypothetical` must not say "your", "you're" or "you are" (lint checks 25 to 28).
+- `learnloop stage` derives `cold-start` (no `MISSION.md`, no items, or placement not settled), then `review`, `continue`, `graduate` or `maintain`. Placement is settled by any evidence, an assumed or taught item, or `placement skip`.
 - A source has a tier: `official`, `canonical`, `practitioner` or `unvetted` (the default at ingest). A qualifying tier needs a stated reason and sets `trust: reviewed`. Files with no tier count as `practitioner` if `trust: reviewed`, and as `unvetted` otherwise. `source tier` rewrites only the front matter.
 - A lesson declares `data-mode`. A guide must name a qualifying source, send the learner to it (`section.read-first` with an external link, a `.time` and at least two `.look-for` questions), end in `section.practice`, and keep its own prose to 150 words and the whole lesson to 600. An authored lesson must state its gap, and three or more references to `official` or `canonical` sources make it an error.
 - A `blockquote` with `cite="sources/<slug>.md ¶N"` must be verbatim from that paragraph. Quotations over 40 words, or more than three in a lesson, warn. A list of stock phrases (hedging about proof, throat clearing, a lesson narrating itself, empty emphasis) is an error in prose.

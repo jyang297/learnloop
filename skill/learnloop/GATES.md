@@ -21,6 +21,14 @@ A cold attempt on a planned item is how placement works. Use the same commands a
 
 A prerequisite is satisfied when it is `assumed`, `independent` or `mastered`. `guided` is not enough.
 
+## Graduation
+
+A target is one thing the learner wants to be able to do. It links the items that serve it, names the level each must reach (`independent` by default, or `mastered`), and may name a capstone: an ordinary map item whose task is the whole target. The capstone counts as met at `independent` or `mastered`, under the same rules as any item, so with a grader configured it needs a grader-judged pass. It need not be one of the linked items, and a target may have a capstone and no linked items.
+
+An `assumed` item meets a target whose level is `independent`: `learnloop assume` is the learner's stated waiver, with its reason on record. The graduation report lists it as assumed, with no evidence. It does not meet a `mastered` target, and an assumed capstone does not count.
+
+A target is `open` until every linked item meets the level, no linked item is `DECAYED`, and the capstone is met. Then it is `ready`. `learnloop graduate <id>` records the graduation and writes `graduations/<id>.md` with the evidence behind it. A graduated target never reverts. If a linked item later falls below the level or decays, the target shows `graduated, N item(s) slipped since` and lists them. Graduating one target does not end the workspace: the others stay open, and the review schedule keeps running.
+
 ## Evidence kinds
 
 - `guided`: the user worked with you alongside: worked examples, step hints, in-lesson quizzes taken straight after reading.

@@ -28,6 +28,11 @@ from pathlib import Path
 STATE_REL = Path("state") / "items.json"
 JOURNAL_REL = Path("state") / "journal.jsonl"
 CONFIG_REL = Path("state") / "config.json"
+TARGETS_REL = Path("state") / "targets.json"
+CONTEXT_REL = Path("state") / "context.json"
+GRADUATIONS_DIR = "graduations"
+TARGET_LEVELS = ("independent", "mastered")
+EXAMPLE_SCENARIOS = ("learner", "hypothetical", "source")
 GRADED_KINDS = ("independent", "transfer")  # evidence the independent grader must have judged
 GRADER_TIMEOUT = 300
 TAIL_CHARS = 600
@@ -290,6 +295,15 @@ def is_planned(item: dict) -> bool:
     return bool(item.get("planned"))
 
 
+def is_prepared(item: dict) -> bool:
+    """A planned item that has a lesson and prompts written ahead of delivery."""
+    return is_planned(item) and bool(item.get("prepared"))
+
+
+def level_label(item: dict, level: str) -> str:
+    return f"{level}, lesson prepared" if is_prepared(item) else level
+
+
 def requires_of(item: dict) -> list:
     return list(item.get("requires") or [])
 
@@ -394,6 +408,8 @@ def next_data(state: dict, required: bool) -> dict:
             continue
         unmet = unmet_requires(state, it, required)
         row = {"id": i, "title": it["title"], "why": it.get("why", "")}
+        if is_prepared(it):
+            row["prepared"] = True
         if unmet:
             blocked.append(dict(row, unmet=[{"id": r, "level": level_of(state, r, required)} for r in unmet]))
         else:
@@ -477,18 +493,20 @@ def cmd_add(args) -> None:
         raise Fail("item id must be dash-case: lowercase letters, digits, dashes")
     if existing is None and not args.title:
         raise Fail("--title is required for a new item")
-    if args.lesson and not (ws / args.lesson).is_file():
-        raise Fail(f"lesson file not found: {args.lesson}")
+    prepared = (existing or {}).get("prepared") or {}
+    lesson = args.lesson or prepared.get("lesson")
+    if lesson and not (ws / lesson).is_file():
+        raise Fail(f"lesson file not found: {lesson}")
     if len(args.q) != len(args.a):
         raise Fail("every --q needs a matching --a")
     reqs = split_ids(args.requires)
     now = today()
-    prompts = [{"q": q, "a": a} for q, a in zip(args.q, args.a)]
-    mode = lesson_mode_of(_parse((ws / args.lesson).read_text(errors="replace"))) if args.lesson else "unknown"
+    prompts = [{"q": q, "a": a} for q, a in zip(args.q, args.a)] if args.q else list(prepared.get("prompts") or [])
+    mode = lesson_mode_of(_parse((ws / lesson).read_text(errors="replace"))) if lesson else "unknown"
     if existing is None:
         validate_requires(state, args.id, reqs)
         item = state["items"][args.id] = {
-            "title": args.title, "lesson": args.lesson, "created": now.isoformat(),
+            "title": args.title, "lesson": lesson, "created": now.isoformat(),
             "prompts": prompts, "evidence": [], "srs": new_srs(now), "requires": reqs,
             "lesson_mode": mode}
         if args.why:
@@ -503,22 +521,51 @@ def cmd_add(args) -> None:
             item["title"] = args.title
         if args.why:
             item["why"] = args.why
-        item["lesson"] = args.lesson
+        item["lesson"] = lesson
         item["lesson_mode"] = mode
         item["prompts"] = prompts
         item["srs"] = new_srs(now)
         item.pop("planned", None)
         item.pop("assumed", None)
+        item.pop("prepared", None)
     save(ws, state)
-    journal(ws, "add", args.id, item["title"] + (" (was planned)" if existing is not None else ""))
+    journal(ws, "add", args.id, item["title"] + (" (was planned)" if existing is not None else "")
+            + (" (used the prepared lesson)" if prepared else ""))
     kept = f"; kept {len(item['evidence'])} piece(s) of evidence" if existing is not None and item["evidence"] else ""
     print(f"added '{args.id}', first review due {item['srs']['due']}{kept}")
-    if not args.q:
+    if prepared:
+        print(f"used the prepared material: lesson {lesson}, {len(prompts)} prompt(s)")
+    if not prompts:
         print("warning: no retrieval prompts; add some with `learnloop prompt`", file=sys.stderr)
     unmet = unmet_requires(state, item, grader_required(ws))
     if unmet:
         named = ", ".join(f"{r} ({level_of(state, r, grader_required(ws))})" for r in unmet)
         print(f"warning: prerequisites not yet satisfied for '{args.id}': {named}", file=sys.stderr)
+
+
+def cmd_prepare(args) -> None:
+    ws = find_workspace(Path.cwd())
+    state = load(ws)
+    item = get_item(state, args.id)
+    if not is_planned(item):
+        raise Fail(f"'{args.id}' is already taught; only a planned item can have a lesson prepared")
+    if not args.lesson:
+        raise Fail("--lesson is required (the workspace-relative path of the prepared lesson)")
+    if not (ws / args.lesson).is_file():
+        raise Fail(f"lesson file not found: {args.lesson}")
+    if len(args.q) != len(args.a):
+        raise Fail("every --q needs a matching --a")
+    if not args.q:
+        raise Fail("give at least one --q and --a: the prompts are prepared with the lesson")
+    mode = lesson_mode_of(_parse((ws / args.lesson).read_text(errors="replace")))
+    replaced = bool(item.get("prepared"))
+    item["prepared"] = {"lesson": args.lesson, "lesson_mode": mode, "date": today().isoformat(),
+                        "prompts": [{"q": q, "a": a} for q, a in zip(args.q, args.a)]}
+    save(ws, state)
+    journal(ws, "prepare", args.id, f"{args.lesson}, {len(args.q)} prompt(s)" + (" (replaced)" if replaced else ""))
+    print(f"prepared '{args.id}': lesson {args.lesson}, {len(args.q)} prompt(s)"
+          + (", replacing the earlier material" if replaced else "")
+          + f". It stays planned. Deliver it, then `learnloop add {args.id}`")
 
 
 def cmd_plan(args) -> None:
@@ -1049,6 +1096,8 @@ def cmd_status(args) -> None:
                      "retention": g["retention"], "decayed": g["decayed"],
                      "misconceptions": g["misconceptions"],
                      "due": it["srs"]["due"] if it.get("srs") else None, "needs": g["needs"]})
+        if is_prepared(it):
+            rows[-1]["lesson_prepared"] = True
     if args.json:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return
@@ -1063,8 +1112,9 @@ def cmd_status(args) -> None:
     for r in rows:
         flags = f"{mark(r['independent'])} {mark(r['transfer'])} {mark(r['retention'])}"
         decay = "  DECAYED" if r["decayed"] else ""
+        prep = f"  ({r['level']}, lesson prepared)" if r.get("lesson_prepared") else ""
         print(f"{r['id'].ljust(width)}  {r['level'].ljust(11)}  {flags}  "
-              f"{str(r['misconceptions']).ljust(4)}  {r['due'] or '-'}{decay}")
+              f"{str(r['misconceptions']).ljust(4)}  {r['due'] or '-'}{decay}{prep}")
     print("\n" + progress_line([r["level"] for r in rows]))
     print("I = independent, T = transfer, R = delayed retention. mastered = all three and no open misconception (misc).")
     if not required:
@@ -1089,14 +1139,21 @@ def cmd_next(args) -> None:
     out.append("## Ready")
     for r in data["ready"]:
         why = f" - {r['why']}" if r["why"] else ""
-        out.append(f"- {r['id']}: {r['title']} (unlocks {r['unlocks']}){why}")
+        mark = " [planned, lesson prepared]" if r.get("prepared") else ""
+        out.append(f"- {r['id']}: {r['title']} (unlocks {r['unlocks']}){mark}{why}")
     if not data["ready"]:
         out.append("none")
     out += ["", "## Blocked"]
     for r in data["blocked"]:
-        out.append(f"- {r['id']}: {r['title']}; needs " + ", ".join(f"{u['id']} ({u['level']})" for u in r["unmet"]))
+        mark = " [planned, lesson prepared]" if r.get("prepared") else ""
+        out.append(f"- {r['id']}: {r['title']}{mark}; needs "
+                   + ", ".join(f"{u['id']} ({u['level']})" for u in r["unmet"]))
     if not data["blocked"]:
         out.append("none")
+    ready = ready_targets(ws, load(ws))
+    if ready:
+        out.append("")
+        out += ready_lines(ready)
     print("\n".join(out))
 
 
@@ -1112,7 +1169,7 @@ def cmd_map(args) -> None:
         return
     for i in topo_order(state):
         it = state["items"][i]
-        print(f"{i}  {it['title']}  [{gates(it, required)['level']}]  requires: {', '.join(requires_of(it)) or 'none'}")
+        print(f"{i}  {it['title']}  [{level_label(it, gates(it, required)['level'])}]  requires: {', '.join(requires_of(it)) or 'none'}")
 
 
 def cmd_misconception(args) -> None:
@@ -1173,10 +1230,13 @@ def cmd_resume(args) -> None:
     on = today()
     items = state["items"]
     required = grader_required(ws)
-    out = [f"# learnloop resume ({on})", f"workspace: {ws}", ""]
+    out = [f"Stage: {stage_data(ws, state)['stage']}", f"# learnloop resume ({on})", f"workspace: {ws}", ""]
 
     mission = mission_summary(ws)
     out += ["## Mission", mission or "MISSION.md is missing or empty. Interview the learner before teaching.", ""]
+    facts = load_context(ws)["facts"]
+    if facts:
+        out += [f"Learner context: {len(facts)} fact(s) recorded. List them with `learnloop context list`.", ""]
     out += ["## Rules", RESUME_RULES]
     if not required:
         out.append(NO_GRADER_NOTICE)
@@ -1232,7 +1292,8 @@ def cmd_resume(args) -> None:
         out.append("Repair first:")
         out += [f"- {r['id']}: {r['title']} ({r['why']})" for r in nxt["repair"]]
     if nxt["ready"]:
-        out += [f"- {r['id']}: {r['title']}" + (f" - {r['why']}" if r["why"] else "") for r in nxt["ready"][:3]]
+        out += [f"- {r['id']}: {r['title']}" + (" [planned, lesson prepared]" if r.get("prepared") else "")
+                + (f" - {r['why']}" if r["why"] else "") for r in nxt["ready"][:3]]
     elif nxt["empty"]:
         if not nxt["repair"]:
             out.append("The map is empty. Propose one from the mission with `learnloop plan`.")
@@ -1246,7 +1307,7 @@ def cmd_resume(args) -> None:
             g = gates(it, required)
             need = f"; next: {g['needs'][0]}" if g["needs"] else ""
             decay = " DECAYED" if g["decayed"] else ""
-            out.append(f"- {i}: {g['level']}{decay}{need}")
+            out.append(f"- {i}: {level_label(it, g['level'])}{decay}{need}")
     else:
         out.append("none yet")
     out.append("")
@@ -1265,7 +1326,491 @@ def cmd_resume(args) -> None:
     pointers += [str(p.relative_to(ws)) for p in records[-3:]]
     out.append("## Read next")
     out.append(", ".join(pointers) if pointers else "nothing written yet")
+    ready = ready_targets(ws, state)
+    if ready:
+        out += ["", "## Ready to graduate"] + ready_lines(ready)
     print("\n".join(out))
+
+
+# -------------------------------------------------------------------- context
+
+def load_context(ws: Path) -> dict:
+    """{"next": int, "facts": [{"n", "fact", "date"}]}. An absent file is an empty store."""
+    path = ws / CONTEXT_REL
+    if not path.is_file():
+        return {"next": 1, "facts": []}
+    try:
+        data = json.loads(path.read_text())
+    except json.JSONDecodeError as e:
+        raise Fail(f"{CONTEXT_REL} is not valid JSON ({e})")
+    if not (isinstance(data, dict) and isinstance(data.get("facts"), list)):
+        raise Fail(f"{CONTEXT_REL} must hold an object with a 'facts' list")
+    data["next"] = max(int(data.get("next") or 1), max((f["n"] for f in data["facts"]), default=0) + 1)
+    return data
+
+
+def save_context(ws: Path, ctx: dict) -> None:
+    path = ws / CONTEXT_REL
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(ctx, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+
+
+def cmd_context(args) -> None:
+    ws = find_workspace(Path.cwd())
+    ctx = load_context(ws)
+    if args.xcmd == "list":
+        if args.json:
+            print(json.dumps(ctx["facts"], indent=2, ensure_ascii=False))
+            return
+        if not ctx["facts"]:
+            print("no context recorded (learnloop context add \"<fact the learner stated>\")")
+            return
+        for f in ctx["facts"]:
+            print(f"{f['n']}. {f['fact']} (recorded {f['date']})")
+        return
+    if args.xcmd == "add":
+        fact = " ".join(args.fact.split())
+        if not fact:
+            raise Fail("the fact is empty; record what the learner stated about themselves or their environment")
+        n = ctx["next"]
+        ctx["facts"].append({"n": n, "fact": fact, "date": today().isoformat()})
+        ctx["next"] = n + 1
+        save_context(ws, ctx)
+        journal(ws, "context", "", f"#{n}: {fact}")
+        print(f"context {n} recorded")
+        return
+    found = next((f for f in ctx["facts"] if f["n"] == args.n), None)
+    if not found:
+        known = ", ".join(str(f["n"]) for f in ctx["facts"]) or "none"
+        raise Fail(f"no context fact {args.n} (known: {known})")
+    ctx["facts"].remove(found)
+    save_context(ws, ctx)
+    journal(ws, "context", "", f"#{args.n} removed: {found['fact']}")
+    print(f"context {args.n} removed")
+
+
+# -------------------------------------------------------------------- targets
+
+def load_targets(ws: Path) -> dict:
+    """{target id: target}. An absent file means no targets."""
+    path = ws / TARGETS_REL
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except json.JSONDecodeError as e:
+        raise Fail(f"{TARGETS_REL} is not valid JSON ({e})")
+    if not (isinstance(data, dict) and isinstance(data.get("targets"), dict)):
+        raise Fail(f"{TARGETS_REL} must hold an object with a 'targets' object")
+    return data["targets"]
+
+
+def save_targets(ws: Path, targets: dict) -> None:
+    path = ws / TARGETS_REL
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"version": 1, "targets": targets}, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+
+
+def get_target(targets: dict, tid: str) -> dict:
+    try:
+        return targets[tid]
+    except KeyError:
+        known = ", ".join(sorted(targets)) or "none"
+        raise Fail(f"unknown target '{tid}' (known: {known})")
+
+
+def meets_level(level: str, required: str) -> bool:
+    """`mastered` also satisfies `independent`."""
+    return level == "mastered" or (required == "independent" and level == "independent")
+
+
+def item_standing(state: dict, item_id: str, required_level: str, grader_req: bool,
+                  allow_assumed: bool = True) -> dict:
+    """Where one item stands against a required level, and what it still needs."""
+    it = state["items"].get(item_id)
+    if it is None:
+        return {"id": item_id, "title": "", "level": "missing", "decayed": False, "met": False,
+                "needs": ["the item is no longer on the map"]}
+    g = gates(it, grader_req)
+    if is_planned(it):
+        needs = (["assumed with no evidence; needs an independent pass"] if it.get("assumed")
+                 else ["not taught yet; teach it, or place out of it with a cold independent attempt"])
+    elif required_level == "mastered":
+        needs = list(g["needs"])
+    else:
+        needs = g["needs"][:1] if not g["independent"] else []
+    if g["decayed"]:
+        needs = ["decayed: a delayed retrieval failed; repair it, then pass a retrieval"]
+    met = meets_level(g["level"], required_level) and not g["decayed"]
+    if allow_assumed and is_planned(it) and it.get("assumed") and required_level == "independent":
+        # `assume` is the learner's explicit, reasoned waiver; it carries an independent-level target.
+        met = True
+    return {"id": item_id, "title": it["title"], "level": g["level"], "decayed": g["decayed"],
+            "met": met, "needs": [] if met else needs}
+
+
+def target_standing(state: dict, tid: str, target: dict, grader_req: bool) -> dict:
+    level = target.get("level", "independent")
+    rows = [item_standing(state, i, level, grader_req) for i in target.get("items", [])]
+    cap_id = target.get("capstone")
+    cap = item_standing(state, cap_id, "independent", grader_req, allow_assumed=False) if cap_id else None
+    graduated = target.get("graduated")
+    everything = rows + ([cap] if cap and cap_id not in target.get("items", []) else [])
+    all_met = bool(everything) and all(r["met"] for r in everything)
+    slipped = [r["id"] for r in everything if not r["met"]] if graduated else []
+    missing = []
+    if not everything:
+        missing.append(f"no items linked (learnloop target link {tid} --add <ids>)")
+    for r in rows:
+        if not r["met"]:
+            missing.append(f"{r['id']} is {r['level']}{' and decayed' if r['decayed'] else ''}; needs "
+                           + "; ".join(r["needs"]))
+    if cap and not cap["met"] and cap_id not in target.get("items", []):
+        missing.append(f"capstone {cap_id} is {cap['level']}; needs " + "; ".join(cap["needs"]))
+    if graduated:
+        status = "graduated"
+    elif all_met:
+        status = "ready"
+    else:
+        status = "open"
+    return {"id": tid, "title": target["title"], "level": level, "status": status,
+            "graduated": graduated, "met": sum(r["met"] for r in rows), "total": len(rows),
+            "items": rows, "capstone": cap, "slipped": slipped, "missing": [] if status != "open" else missing}
+
+
+def status_label(st: dict) -> str:
+    if st["status"] == "graduated" and st["slipped"]:
+        return f"graduated, {len(st['slipped'])} item(s) slipped since"
+    return st["status"]
+
+
+def ready_targets(ws: Path, state: dict) -> list:
+    required = grader_required(ws)
+    return [tid for tid, t in sorted(load_targets(ws).items())
+            if target_standing(state, tid, t, required)["status"] == "ready"]
+
+
+def ready_lines(ids: list) -> list:
+    return [f"Ready to graduate: {t} (learnloop graduate {t})" for t in ids]
+
+
+def cmd_target(args) -> None:
+    ws = find_workspace(Path.cwd())
+    state = load(ws)
+    targets = load_targets(ws)
+    required = grader_required(ws)
+    sub = args.tcmd
+    if sub == "list":
+        rows = [target_standing(state, tid, t, required) for tid, t in sorted(targets.items())]
+        linked = {i for t in targets.values() for i in [*t.get("items", []), *([t["capstone"]] if t.get("capstone") else [])]}
+        empty = [r["id"] for r in rows if not r["total"]]
+        unlinked = sorted(i for i in state["items"] if i not in linked) if targets else []
+        if args.json:
+            print(json.dumps({"targets": rows, "targets_without_items": empty, "items_serving_no_target": unlinked},
+                             indent=2, ensure_ascii=False))
+            return
+        if not rows:
+            print("no targets yet (learnloop target add <id> --title \"..\" --items a,b)")
+            return
+        width = max(len(r["id"]) for r in rows)
+        for r in rows:
+            cap = ""
+            if r["capstone"]:
+                cap = f"; capstone {r['capstone']['id']} {'met' if r['capstone']['met'] else 'not met'}"
+            print(f"{r['id'].ljust(width)}  {status_label(r)}  {r['met']}/{r['total']} items at {r['level']}{cap}"
+                  f"  {r['title']}")
+        for tid in empty:
+            print(f"warning: target '{tid}' has no items (learnloop target link {tid} --add <ids>)")
+        if unlinked:
+            print(f"warning: items that serve no target: {', '.join(unlinked)}")
+        return
+    if sub == "show":
+        st = target_standing(state, args.id, get_target(targets, args.id), required)
+        print(f"{st['id']}: {st['title']}")
+        print(f"status: {status_label(st)}" + (f" (graduated {st['graduated']})" if st["graduated"] else ""))
+        print(f"required level: {st['level']}; {st['met']}/{st['total']} items met")
+        for r in st["items"]:
+            flag = " DECAYED" if r["decayed"] else ""
+            print(f"- {r['id']}: {r['level']}{flag}" + (" (met)" if r["met"] else ""))
+            for n in r["needs"]:
+                print(f"    needs: {n}")
+        if st["capstone"]:
+            c = st["capstone"]
+            print(f"capstone {c['id']}: {c['level']}" + (" (met)" if c["met"] else " (not met)"))
+            for n in c["needs"]:
+                print(f"    needs: {n}")
+        if st["slipped"]:
+            print("slipped since graduating: " + ", ".join(st["slipped"]))
+        return
+    if sub == "remove":
+        get_target(targets, args.id)
+        del targets[args.id]
+        save_targets(ws, targets)
+        journal(ws, "target", args.id, "removed")
+        print(f"target '{args.id}' removed")
+        return
+
+    def check_items(ids: list) -> None:
+        for i in ids:
+            get_item(state, i)
+
+    if sub == "add":
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.id):
+            raise Fail("target id must be dash-case: lowercase letters, digits, dashes")
+        if args.id in targets:
+            raise Fail(f"target '{args.id}' already exists")
+        if not (args.title or "").strip():
+            raise Fail("--title is required (the one thing the learner wants to be able to do)")
+        ids = list(dict.fromkeys(split_ids(args.items)))
+        check_items(ids)
+        if args.capstone:
+            get_item(state, args.capstone)
+        targets[args.id] = {"title": args.title.strip(), "items": ids, "level": args.level or "independent",
+                            "capstone": args.capstone or None, "created": today().isoformat(),
+                            "graduated": None}
+        save_targets(ws, targets)
+        journal(ws, "target", args.id, f"added: {args.title.strip()} ({len(ids)} item(s))")
+        print(f"target '{args.id}' added with {len(ids)} item(s) at {targets[args.id]['level']}"
+              + (f", capstone {args.capstone}" if args.capstone else ""))
+        return
+    # link
+    t = get_target(targets, args.id)
+    add, remove = split_ids(args.add), split_ids(args.remove)
+    if args.capstone and args.no_capstone:
+        raise Fail("--capstone and --no-capstone contradict each other")
+    if not (add or remove or args.level or args.capstone or args.no_capstone):
+        print(f"'{args.id}' links: {', '.join(t['items']) or 'no items'} (level {t['level']}"
+              + (f", capstone {t['capstone']}" if t.get("capstone") else "") + ")")
+        return
+    check_items(add)
+    for r in remove:
+        if r not in t["items"]:
+            raise Fail(f"'{r}' is not linked to target '{args.id}' (it links: {', '.join(t['items']) or 'no items'})")
+    if args.capstone:
+        get_item(state, args.capstone)
+        t["capstone"] = args.capstone
+    if args.no_capstone:
+        t["capstone"] = None
+    if args.level:
+        t["level"] = args.level
+    t["items"] = list(dict.fromkeys([i for i in t["items"] if i not in remove] + add))
+    save_targets(ws, targets)
+    journal(ws, "target", args.id, ("+" + ",".join(add) if add else "") + (" -" + ",".join(remove) if remove else "")
+            + (f" level {args.level}" if args.level else "")
+            + (f" capstone {args.capstone}" if args.capstone else "") + (" no capstone" if args.no_capstone else ""))
+    print(f"target '{args.id}' now links: {', '.join(t['items']) or 'no items'} (level {t['level']}"
+          + (f", capstone {t['capstone']}" if t.get("capstone") else "") + ")")
+
+
+# ----------------------------------------------------------------- graduation
+
+def gate_evidence(item: dict, level: str, grader_req: bool) -> list:
+    """The evidence that satisfied the gates for `level`: the counting independent pass, and for
+    `mastered` also the transfer pass and the delayed retrieval."""
+    ev = sorted(item["evidence"], key=lambda e: e["date"])
+    on = independent_pass_date(item, grader_req)
+    if not on:
+        return []
+    out = [next(e for e in ev if e["kind"] == "independent" and is_pass(e) and e["hints"] <= MAX_HINTS_INDEPENDENT
+                and evidence_counts(e, grader_req))]
+    if level == "mastered":
+        tr = next((e for e in ev if e["kind"] == "transfer" and is_pass(e) and e["hints"] <= MAX_HINTS_INDEPENDENT
+                   and e["date"] >= on and evidence_counts(e, grader_req)), None)
+        if tr:
+            out.append(tr)
+        floor = (dt.date.fromisoformat(on) + dt.timedelta(days=RETENTION_DAYS)).isoformat()
+        delayed = [e for e in ev if e["kind"] == "retrieval" and e["date"] >= floor]
+        if delayed and is_pass(delayed[-1]) and delayed[-1]["hints"] == 0:
+            out.append(delayed[-1])
+    return out
+
+
+def graduation_report(state: dict, tid: str, target: dict, on: dt.date, grader_req: bool) -> str:
+    level = target.get("level", "independent")
+    items = state["items"]
+    lines = [f"# Graduation: {target['title']}", "", f"- Target: `{tid}`", f"- Graduated: {on.isoformat()}",
+             f"- Required level: {level}", "", "## Items", ""]
+
+    def describe(item_id: str, need_level: str) -> list:
+        it = items[item_id]
+        g = gates(it, grader_req)
+        out = [f"### {item_id}: {it['title']}", "", f"- Level: {g['level']}"]
+        for e in gate_evidence(it, need_level, grader_req):
+            out.append(f"- Evidence: {e['date']}, {e['kind']}/{e['grade']}, {e['hints']} hint(s), "
+                       f"graded by {e.get('graded_by', 'teacher')}")
+        for m in it.get("misconceptions", []):
+            if not m["resolved"]:
+                out.append(f"- Open misconception {m['n']}: {m['belief']}")
+        return out + [""]
+
+    for i in target.get("items", []):
+        lines += describe(i, level)
+    cap_id = target.get("capstone")
+    if cap_id:
+        cap = describe(cap_id, "independent")[:-1]
+        ev = gate_evidence(items[cap_id], "independent", grader_req)
+        if ev:
+            e = ev[0]
+            cap += [f"- Capstone attempt: {e.get('note') or 'no task recorded'}"]
+            if e.get("verdict"):
+                cap += [f"- Grader verdict: {e['verdict']} by {e.get('graded_by', 'teacher')}"
+                        + (f". {e['reasons']}" if e.get("reasons") else "")]
+        lines += ["## Capstone", ""] + cap + [""]
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def cmd_graduate(args) -> int:
+    ws = find_workspace(Path.cwd())
+    state = load(ws)
+    targets = load_targets(ws)
+    required = grader_required(ws)
+    if args.id:
+        if args.json:
+            raise Fail("--json is for the report: run `learnloop graduate --json` with no target")
+        target = get_target(targets, args.id)
+        st = target_standing(state, args.id, target, required)
+        rel = f"{GRADUATIONS_DIR}/{args.id}.md"
+        if st["status"] == "graduated":
+            print(f"'{args.id}' graduated on {st['graduated']}" + (f" ({rel})" if (ws / rel).is_file() else ""))
+            if st["slipped"]:
+                print(f"{len(st['slipped'])} item(s) slipped since: {', '.join(st['slipped'])}")
+            return 0
+        if st["status"] == "open":
+            print(f"'{args.id}' is not ready to graduate. Missing:")
+            for m in st["missing"]:
+                print(f"- {m}")
+            return 1
+        on = today()
+        target["graduated"] = on.isoformat()
+        (ws / GRADUATIONS_DIR).mkdir(exist_ok=True)
+        (ws / rel).write_text(graduation_report(state, args.id, target, on, required))
+        save_targets(ws, targets)
+        journal(ws, "graduate", args.id, target["title"])
+        print(f"graduated '{args.id}' on {on.isoformat()}")
+        print(f"report: {rel}")
+        return 0
+    rows = [target_standing(state, tid, t, required) for tid, t in sorted(targets.items())]
+    done = sum(r["status"] == "graduated" for r in rows)
+    if args.json:
+        print(json.dumps({"targets": rows, "graduated": done, "total": len(rows),
+                          "all_graduated": bool(rows) and done == len(rows)}, indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("no targets defined. Add one per thing the learner wants to be able to do: "
+              "learnloop target add <id> --title \"..\" --items a,b")
+        return 0
+    for r in rows:
+        head = f"{r['id']}: {status_label(r)}"
+        if r["status"] == "graduated":
+            print(head + f" (graduated {r['graduated']})")
+            if r["slipped"]:
+                print(f"    slipped: {', '.join(r['slipped'])}")
+        elif r["status"] == "ready":
+            print(head + f". Run `learnloop graduate {r['id']}`.")
+        else:
+            print(head)
+            for m in r["missing"]:
+                print(f"    missing: {m}")
+    if done == len(rows):
+        print("all targets graduated")
+    print(f"{done} of {len(rows)} targets graduated")
+    return 0
+
+
+# ---------------------------------------------------------------------- stage
+
+def placement_settled(ws: Path, state: dict) -> bool:
+    if "placement_skipped" in load_config(ws):
+        return True
+    return any(it["evidence"] or it.get("assumed") or not is_planned(it) for it in state["items"].values())
+
+
+def cmd_placement(args) -> None:
+    ws = find_workspace(Path.cwd())
+    reason = " ".join((args.reason or "").split())
+    if not reason:
+        raise Fail("--reason is required (why placement is not being run)")
+    cfg = load_config(ws)
+    cfg["placement_skipped"] = {"reason": reason, "date": today().isoformat()}
+    save_config(ws, cfg)
+    journal(ws, "placement", "", f"skipped: {reason}")
+    print(f"placement skipped: {reason}")
+
+
+def stage_data(ws: Path, state: dict) -> dict:
+    required = grader_required(ws)
+    on = today()
+    ready = ready_targets(ws, state)
+    targets = load_targets(ws)
+    base = {"ready_targets": ready, "missing": [], "advice": [], "reasons": []}
+    has_mission = (ws / "MISSION.md").is_file()
+    checklist = [
+        (has_mission, "MISSION.md exists", "MISSION.md is missing",
+         "interview the learner and write MISSION.md (see teach/MISSION-FORMAT.md)"),
+        (bool(state["items"]), "the map has items", "the map has no items",
+         "propose a map and register it with `learnloop plan <id> --title ..`"),
+        (placement_settled(ws, state), "placement is settled", "placement is not settled",
+         "run a cold task on the most advanced claimed item (`learnloop start`), or "
+         "`learnloop placement skip --reason \"..\"`"),
+    ]
+    base["checklist"] = [{"done": d, "text": ok if d else bad, "action": None if d else act}
+                         for d, ok, bad, act in checklist]
+    if not all(c[0] for c in checklist):
+        base["stage"] = "cold-start"
+        base["reasons"] = [bad for d, _, bad, _ in checklist if not d]
+        base["missing"] = [f"{bad}: {act}" for d, _, bad, act in checklist if not d]
+        if not targets:
+            base["advice"].append("no targets are defined: `learnloop target add <id> --title \"..\" --items a,b` "
+                                  "for each \"Success looks like\" line")
+        qualifying = [p for p in source_files(ws)
+                      if effective_tier(parse_source(p.read_text(errors="replace"))[0]) in QUALIFYING_TIERS]
+        if not qualifying:
+            base["advice"].append("no source has a qualifying tier: ingest one and set it with "
+                                  "`learnloop source tier <slug> <tier> --reason \"..\"`")
+        return base
+    due = [i for i, _ in due_items(state, on)]
+    decayed = [i for i, it in sorted(state["items"].items()) if gates(it, required)["decayed"]]
+    review = sorted(set(due) | set(decayed))
+    nxt = next_data(state, required)
+    if review:
+        base["stage"] = "review"
+        base["reasons"].append(f"{len(review)} item(s) due or decayed: {', '.join(review)}")
+    elif nxt["repair"] or nxt["ready"]:
+        base["stage"] = "continue"
+        names = [r["id"] for r in nxt["repair"]] + [r["id"] for r in nxt["ready"]]
+        base["reasons"].append(f"nothing is due; {len(names)} item(s) ready or in repair: {', '.join(names)}")
+    elif ready:
+        base["stage"] = "graduate"
+        base["reasons"].append(f"nothing is due or ready to teach; {len(ready)} target(s) ready to graduate")
+    elif targets and all(target_standing(state, t, v, required)["status"] == "graduated"
+                         for t, v in targets.items()):
+        base["stage"] = "maintain"
+        base["reasons"].append(f"all {len(targets)} target(s) graduated; keep reviewing what is due")
+    else:
+        base["stage"] = "continue"
+        base["reasons"].append("nothing is due, ready or in repair: the rest of the map is blocked or assumed. "
+                               "See `learnloop next`")
+    return base
+
+
+def cmd_stage(args) -> None:
+    ws = find_workspace(Path.cwd())
+    data = stage_data(ws, load(ws))
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return
+    print(f"Stage: {data['stage']}")
+    for r in data["reasons"]:
+        print(f"- {r}")
+    if data["stage"] == "cold-start":
+        for c in data["checklist"]:
+            print(f"[{'x' if c['done'] else ' '}] {c['text']}" + ("" if c["done"] else f": {c['action']}"))
+        for a in data["advice"]:
+            print(f"advice: {a}")
+    for line in ready_lines(data["ready_targets"]):
+        print(line)
 
 
 # --------------------------------------------------------------------- ingest
@@ -1596,6 +2141,7 @@ def cmd_export(args) -> None:
 SOURCE_REF_RE = re.compile(r"(?<![A-Za-z0-9_-])sources/([A-Za-z0-9][A-Za-z0-9._-]*)\.md\s*¶\s*(\d+)")
 SCHEME_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]*:|//)")
 RECOGNITION_START_RE = re.compile(r"^\s*(?:which|is|are|does|do)\b|^\s*true\s+or\s+false\b", re.I)
+HYPOTHETICAL_YOU_RE = re.compile(r"\b(?:your|you're|you are)\b", re.I)
 LETTERED_OPTION_RE = re.compile(r"(?<![\w(])(?:\(([A-Ea-e])\)|([A-Ea-e])\))")
 
 # Phrases that carry nothing for the learner. Check 24 reports each one it finds in the prose.
@@ -1675,6 +2221,8 @@ class _LessonParser(html.parser.HTMLParser):
         self.rf_time = False
         self.look_for = []   # item count of each .look-for list inside section.read-first
         self.practice_parts = 0  # fieldset.quiz and .task elements inside section.practice
+        self.examples = []   # every section.example: {"scenario", "context", "parts", "hrefs"}
+        self._ex = []        # the examples that are open right now
 
     # ---- frames
     def _block(self):
@@ -1720,6 +2268,8 @@ class _LessonParser(html.parser.HTMLParser):
     def _pop_elems(self, index):
         while len(self.elems) > index:
             e = self.elems.pop()
+            if e.get("example") is not None:
+                self._ex.remove(e["example"])
             if e.get("quote") is not None:
                 q = e["quote"]
                 self._bq.remove(q)
@@ -1733,6 +2283,8 @@ class _LessonParser(html.parser.HTMLParser):
             for f in self.stack:
                 if f["block"]:
                     f["parts"].append(" ")
+            for ex in self._ex:
+                ex["parts"].append(" ")
             if self._opt is not None:
                 self._opt["parts"].append(" ")
 
@@ -1767,6 +2319,12 @@ class _LessonParser(html.parser.HTMLParser):
                 lists[-1]["items"][0] += 1
         if tag not in VOID_TAGS:
             elem = {"tag": tag, "classes": classes}
+            if tag == "section" and "example" in classes:
+                ex = {"scenario": a.get("data-scenario"), "context": a.get("data-context"),
+                      "parts": [], "hrefs": []}
+                elem["example"] = ex
+                self.examples.append(ex)
+                self._ex.append(ex)
             if "look-for" in classes and in_read_first:
                 elem["items"] = [0]
                 self.look_for.append(elem["items"])
@@ -1784,6 +2342,8 @@ class _LessonParser(html.parser.HTMLParser):
                 self.links.append((tag, attr, a[attr], rel))
                 if attr == "href":
                     self._note_refs(urllib.parse.unquote(a[attr]))
+                    for ex in self._ex:
+                        ex["hrefs"].append(urllib.parse.unquote(a[attr]))
         classes = a.get("class", "").split()
         if tag == "fieldset" and "quiz" in classes:
             self._quiz = {"item": a.get("data-item"), "options": []}
@@ -1825,6 +2385,8 @@ class _LessonParser(html.parser.HTMLParser):
                 self.plain.append(data)
         for q in self._bq:
             q["parts"].append(data)
+        for ex in self._ex:
+            ex["parts"].append(data)
         for f in self.stack:
             if f["block"]:
                 f["parts"].append(data)
@@ -1935,7 +2497,8 @@ def lint_lesson(ws: Path, path: Path, rel: str, state: dict, cache: dict) -> tup
 
     # 6. registered
     me = path.resolve()
-    if not any(it.get("lesson") and (ws / it["lesson"]).resolve() == me for it in state["items"].values()):
+    if not any(lp and (ws / lp).resolve() == me
+               for it in state["items"].values() for lp in (it.get("lesson"), (it.get("prepared") or {}).get("lesson"))):
         add("warning", "registered", "no item in state/items.json has this file as its lesson "
                                      "(register it with `learnloop add`)")
 
@@ -2026,7 +2589,49 @@ def lint_lesson(ws: Path, path: Path, rel: str, state: dict, cache: dict) -> tup
             excerpt = prose[max(0, m.start() - 30):m.end() + 30].strip()
             add("error", "filler", f'"{phrase}" ({kind}) in "...{excerpt}...": this phrase carries no '
                                    "information for the learner; delete it or say the specific thing")
+
+    # 25-28. examples: every section.example says whose facts it uses
+    lint_examples(page, add, ws, cache)
     return out, pairs
+
+
+def lint_examples(page, add, ws: Path, cache: dict) -> None:
+    """Checks 25 to 28. 25: data-scenario is learner, hypothetical or source. 26: a learner example names
+    recorded context facts that exist. 27: a source example cites a source paragraph. 28: a hypothetical
+    example does not address the learner."""
+    known = None
+    for n, ex in enumerate(page.examples, 1):
+        who = f"example {n}"
+        scenario = (ex["scenario"] or "").strip()
+        text = normalise_text("".join(ex["parts"]))
+        if scenario not in EXAMPLE_SCENARIOS:
+            found = f'"{scenario}"' if ex["scenario"] is not None else "none"
+            add("error", "example-scenario", f"{who}: data-scenario must be one of "
+                                             f"{', '.join(EXAMPLE_SCENARIOS)} (found {found})")
+        elif scenario == "learner":
+            raw = (ex["context"] or "").strip()
+            ids = [t.strip() for t in raw.split(",")] if raw else []
+            if not ids:
+                add("error", "example-context", f'{who}: data-scenario="learner" needs data-context="<ids>" '
+                                                "naming recorded facts (learnloop context add)")
+            elif not all(t.isdigit() for t in ids):
+                add("error", "example-context", f'{who}: data-context "{raw}" must be a comma-separated '
+                                                'list of context ids, such as "1,3"')
+            else:
+                if known is None:
+                    known = {f["n"] for f in load_context(ws)["facts"]}
+                for t in ids:
+                    if int(t) not in known:
+                        add("error", "example-context", f"{who}: data-context names context {t}, which is "
+                                                        "not recorded (learnloop context list)")
+        elif scenario == "source":
+            if not SOURCE_REF_RE.search(text + " " + " ".join(ex["hrefs"])):
+                add("error", "example-source", f'{who}: data-scenario="source" needs a '
+                                               "sources/<slug>.md ¶N reference inside the section")
+        elif HYPOTHETICAL_YOU_RE.search(text):
+            add("error", "example-hypothetical",
+                'a hypothetical example must not state facts about the learner; describe the scenario in the '
+                'third person ("suppose a team ...")')
 
 
 def lint_guide(page, add, ws: Path, cache: dict) -> None:
@@ -2416,6 +3021,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--a", action="append", default=[], help="its answer (repeatable)")
     s.set_defaults(fn=cmd_add)
 
+    s = sub.add_parser("prepare", help="store a lesson and prompts for a planned item, to deliver later")
+    s.add_argument("id")
+    s.add_argument("--lesson", help="workspace-relative path of the prepared lesson file")
+    s.add_argument("--q", action="append", default=[], help="retrieval question (repeatable)")
+    s.add_argument("--a", action="append", default=[], help="its answer (repeatable)")
+    s.set_defaults(fn=cmd_prepare)
+
     s = sub.add_parser("plan", help="put a not-yet-taught item on the competency map")
     s.add_argument("id")
     s.add_argument("--title", required=True)
@@ -2556,6 +3168,54 @@ def build_parser() -> argparse.ArgumentParser:
     c = ss.add_parser("list", help="slug, title, tier, words and origin of every source")
     c.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_source)
+
+    s = sub.add_parser("target", help="graduation units: one thing the learner wants to be able to do")
+    ts = s.add_subparsers(dest="tcmd", required=True)
+    c = ts.add_parser("add", help="define a target")
+    c.add_argument("id")
+    c.add_argument("--title", help="what the learner wants to be able to do")
+    c.add_argument("--items", help="comma-separated ids of the items that serve it")
+    c.add_argument("--level", choices=TARGET_LEVELS, help="level every linked item must reach (default independent)")
+    c.add_argument("--capstone", help="id of the item that is the target's capstone task")
+    c = ts.add_parser("link", help="change a target's items, level or capstone")
+    c.add_argument("id")
+    c.add_argument("--add", help="comma-separated ids to link")
+    c.add_argument("--remove", help="comma-separated ids to unlink")
+    c.add_argument("--level", choices=TARGET_LEVELS)
+    c.add_argument("--capstone")
+    c.add_argument("--no-capstone", action="store_true", help="remove the capstone")
+    c = ts.add_parser("list", help="every target with its status and counts")
+    c.add_argument("--json", action="store_true")
+    c = ts.add_parser("show", help="one target: each item's level and what it still needs")
+    c.add_argument("id")
+    c = ts.add_parser("remove", help="delete a target")
+    c.add_argument("id")
+    s.set_defaults(fn=cmd_target)
+
+    s = sub.add_parser("graduate", help="report on every target, or graduate one that is ready")
+    s.add_argument("id", nargs="?")
+    s.add_argument("--json", action="store_true", help="the report as JSON")
+    s.set_defaults(fn=cmd_graduate)
+
+    s = sub.add_parser("context", help="facts the learner stated about themselves or their environment")
+    xs = s.add_subparsers(dest="xcmd", required=True)
+    c = xs.add_parser("add", help="record one stated fact")
+    c.add_argument("fact")
+    c = xs.add_parser("list", help="list recorded facts")
+    c.add_argument("--json", action="store_true")
+    c = xs.add_parser("remove", help="delete one fact by number")
+    c.add_argument("n", type=int)
+    s.set_defaults(fn=cmd_context)
+
+    s = sub.add_parser("stage", help="derive the session stage from the workspace")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_stage)
+
+    s = sub.add_parser("placement", help="placement decisions")
+    ps = s.add_subparsers(dest="pcmd", required=True)
+    c = ps.add_parser("skip", help="record that placement is not being run")
+    c.add_argument("--reason", help="why placement is skipped")
+    s.set_defaults(fn=cmd_placement)
 
     s = sub.add_parser("export", help="export to Obsidian notes or an Anki TSV")
     s.add_argument("target", choices=("obsidian", "anki"))

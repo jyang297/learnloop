@@ -9,7 +9,7 @@ If a qualifying source covers the skill, the learner reads the source. The lesso
 A lesson does only what a source cannot:
 
 - say what to read and what to look for
-- work one example in this learner's own situation
+- work one example, from the source, from recorded facts about the learner, or hypothetical
 - address this learner's open misconceptions
 - give practice with feedback
 
@@ -49,7 +49,7 @@ A guide lesson can only name a source with a qualifying tier (`official`, `canon
       <li>Which branch moves, and which stays put?</li>
     </ol>
   </section>
-  <section class="example">...</section>
+  <section class="example" data-scenario="source">...</section>
   <section class="practice">...quizzes or tasks...</section>
   <blockquote cite="sources/pro-git-rebasing.md ¶125">exact words from that paragraph</blockquote>
 </main>
@@ -58,11 +58,23 @@ A guide lesson can only name a source with a qualifying tier (`official`, `canon
 `data-source` may name several slugs separated by spaces. Every part has a job:
 
 - **`section.read-first`** sends the learner to the source: an external `http(s)` link, a `.time` estimate, and a `.look-for` list of at least two questions. The questions make the reading active, because the learner reads to answer them. Write questions the reading answers, not questions that restate the title.
-- **`section.example`** works one example in the learner's own situation, taken from `MISSION.md`. It is not a copy of the source's example. If the learner works on a monorepo, the example uses their monorepo.
+- **`section.example`** works one example. It declares whose facts it uses (see The example rule). Prefer the source's own example when it has one.
 - **`section.practice`** holds at least one `fieldset.quiz` (markup in SKILL.md) or an element with class `task`. This is where the learner's open misconceptions are targeted: run `learnloop misconception list` and write the practice so that each wrong belief gives a wrong answer.
 - **`blockquote`** holds a verbatim quotation (next section).
 
 Everything else is your own prose, and a guide may carry at most 150 words of it. Use it for a one-line bridge between parts, not for explanation. A guide is under 600 visible words in all.
+
+## The example rule
+
+Never write an invented detail as a fact about the learner. Every `section.example` carries `data-scenario`, and lint checks it:
+
+| `data-scenario` | The example uses | Lint requires |
+|---|---|---|
+| `learner` | Facts the learner stated and `learnloop context add` recorded | `data-context="1,3"`, and every id exists in `learnloop context list` |
+| `source` | The source's own example | A `sources/<slug>.md ¶N` reference inside the section |
+| `hypothetical` | A scenario stated as invented, in the third person ("suppose a team ...") | No "your", "you're" or "you are" in the section |
+
+Prefer the source's example when it has one. Use `learner` only for facts that are recorded. The practice task is where the learner brings their own situation: ask for it there instead of guessing it in the example.
 
 ## Quote, do not paraphrase
 
@@ -115,6 +127,6 @@ Do not soften the wording until the check passes. A weaker claim that the paragr
 ## Checklist before showing a lesson
 
 1. The source is ingested, tiered with the learner's agreement, and named in `data-source`.
-2. The example comes from `MISSION.md`, not from the source.
+2. The example is the source's, or uses recorded context, or is a stated hypothetical (see The example rule).
 3. The practice targets the learner's open misconceptions.
 4. `learnloop lint lessons/<file> --verify` reports no errors.

@@ -26,14 +26,16 @@ Your context is disposable. It may be compacted, or the session may end, at any 
 | Command | Use |
 |---|---|
 | `learnloop init` | Once, in an empty directory, before anything else |
-| `learnloop resume` | First thing every session, and again after any compaction |
+| `learnloop resume` | First thing every session, and again after any compaction. Its first line is the stage |
+| `learnloop stage [--json]` | The stage derived from the workspace: `cold-start`, `review`, `continue`, `graduate` or `maintain`, with the reasons |
 | `learnloop due` | The questions for what is due |
 | `learnloop plan <id> --title .. [--requires a,b] [--why ..]` | Put a not-yet-taught item on the map |
 | `learnloop requires <id> [--add a,b] [--remove c]` | Edit prerequisites. Unknown ids and cycles are refused |
 | `learnloop assume <id> --reason ..` / `assume <id> --clear` | Take a planned item as known without evidence. It is never reported as mastered |
 | `learnloop next [--json]` | What to teach next: repair first, then ready, then blocked |
 | `learnloop map [--mermaid]` | The whole map in prerequisite order, with levels |
-| `learnloop add <id> --title .. --lesson .. --q .. --a ..` | After delivering a lesson. On a planned item it converts it to taught and keeps its prerequisites and evidence. Also takes `--requires` and `--why` |
+| `learnloop prepare <id> --lesson .. --q .. --a ..` | Write a lesson ahead of delivery. Stores it on a planned item without changing its level. Running it again replaces it |
+| `learnloop add <id> --title .. --lesson .. --q .. --a ..` | After delivering a lesson. On a planned item it converts it to taught and keeps its prerequisites and evidence. With prepared material, `--lesson` and `--q` may be left out. Also takes `--requires` and `--why` |
 | `learnloop start <id> --kind .. --task .. [--rubric ..]` | Before the user begins an assessed task. The rubric states what a correct answer must show and cannot be changed later |
 | `learnloop hint <id> --note ..` | The moment you give a hint, every time |
 | `learnloop submit <id> [--answer ..\|--answer-file ..]` | The moment the user answers: stores their answer verbatim (stdin if no flag) |
@@ -43,8 +45,12 @@ Your context is disposable. It may be compacted, or the session may end, at any 
 | `learnloop misconception add <id> "<belief>" [--correct ".."]` | The moment you spot a specific wrong belief |
 | `learnloop misconception resolve <id> <n> --note ..` | When the user has shown, unprompted, that the belief is gone |
 | `learnloop misconception list [--all]` | Open misconceptions across all items |
+| `learnloop context add "<fact>"` / `context list` / `context remove <n>` | The moment the learner states a fact about themselves or their environment. Lessons may assert only recorded facts |
+| `learnloop placement skip --reason ".."` | Record that placement is not being run |
+| `learnloop target add <id> --title .. [--items a,b] [--level independent\|mastered] [--capstone <item>]` | One target per "Success looks like" line. Also `target link`, `target list`, `target show`, `target remove` |
+| `learnloop graduate [<id>]` | With no id, a report on every target. With an id, graduates a ready target and writes `graduations/<id>.md` |
 | `learnloop log "<text>"` | Anything a later session must know that no other command captures |
-| `learnloop lint [paths..] [--json] [--verify]` | Before showing a lesson to the user. Checks the lesson mode, citations, source references, quotations, links, quizzes and filler phrases. Exit status 1 on any error. `--verify` has the grader check that each claim you authored is supported by the paragraph it cites |
+| `learnloop lint [paths..] [--json] [--verify]` | Before showing a lesson to the user. Checks the lesson mode, citations, source references, quotations, links, quizzes, example scenarios and filler phrases. Exit status 1 on any error. `--verify` has the grader check that each claim you authored is supported by the paragraph it cites |
 | `learnloop stats [--json]` | Outcome numbers: retention, transfer, hints, items that need attention |
 | `learnloop status` | Before writing a learning record, and at session end |
 | `learnloop show <id>` | Answers and evidence for one item |
@@ -57,16 +63,18 @@ Your context is disposable. It may be compacted, or the session may end, at any 
 
 Once `MISSION.md` is written, lay out the whole path before teaching anything. Work backwards from the mission's "Success looks like" and propose a map of 8 to 20 items. Each item is one skill that a short lesson can teach. Show the map to the learner, adjust it with them, and only then register it with `learnloop plan`, giving each item its prerequisites with `--requires` and its link to the mission with `--why`. `learnloop map` shows the result and `learnloop map --mermaid` draws it.
 
+Each "Success looks like" line becomes a target: `learnloop target add <id> --title ".." --items a,b`. Link every item to the target it serves, and name a capstone task for the target where one fits. Graduation is per target, not once for the workspace. `learnloop target list` warns about items that serve no target.
+
 Then run placement, to find out what the learner already knows. Ask what they already know, and give a cold task on the most advanced item they claim. Open it with `learnloop start`, then `submit`, `grade` and `record` as for any assessed task. If they pass with at most one hint and the grader agrees, the item is placed out and you move to a harder item. If they fail, it stays planned and you move to an easier one. Use `learnloop assume <id> --reason ..` for the prerequisites of anything they passed. Do not teach during placement and do not turn it into an exam: three to five tasks at most. An item the learner placed out of has no lesson, so add retrieval prompts for it with `learnloop prompt`.
 
 ## Session loop
 
-1. **Orient.** If there is no `state/items.json`, run `learnloop init`. Otherwise run `learnloop resume` and read what it points to. If it shows an attempt in progress, continue that attempt; do not restart it or re-ask what the user already answered. If `MISSION.md` is missing, interview the user as `teach` describes before teaching anything.
+1. **Orient.** If there is no `state/items.json`, run `learnloop init`. Otherwise run `learnloop resume`, act on the stage on its first line, and read what it points to. `cold-start` means mission, map or placement is missing: `learnloop stage` lists what. If it shows an attempt in progress, continue that attempt; do not restart it or re-ask what the user already answered. If `MISSION.md` is missing, interview the user as `teach` describes before teaching anything.
 2. **Review first.** Run `learnloop due`. If anything is due, do it before new material: ask each prompt and wait for the user's answer from memory. Do not open the lesson, restate the idea or hint first. Then show the answer (`learnloop show <id>`), agree a grade with the user, and record it with `--kind retrieval`.
-3. **Teach one thing.** Run `learnloop next` and pick from it: repair first, then a ready item, preferring the one that unlocks the most. If the map is empty, propose one first (see The map). Start from the source, not from the lesson: look for a qualifying source that covers the skill (`learnloop source list`, `RESOURCES.md`), and if there is none, find one and ingest it, then agree its tier with the learner. Read [LESSONS.md](./LESSONS.md). With a qualifying source, write a guide lesson to it. With none, write an authored lesson and record the gap in `RESOURCES.md`. Draw every claim from `sources/`, not from memory. Before you show the lesson, run `learnloop lint lessons/<file> --verify` and fix every error.
+3. **Teach one thing.** Run `learnloop next` and pick from it: repair first, then a ready item, preferring the one that unlocks the most. If the map is empty, propose one first (see The map). Start from the source, not from the lesson: look for a qualifying source that covers the skill (`learnloop source list`, `RESOURCES.md`), and if there is none, find one and ingest it, then agree its tier with the learner. Read [LESSONS.md](./LESSONS.md). With a qualifying source, write a guide lesson to it. With none, write an authored lesson and record the gap in `RESOURCES.md`. Draw every claim from `sources/`, not from memory. A lesson may be written ahead with `learnloop prepare`; `learnloop add <id>` then uses it. Record a fact the learner states about themselves the moment they say it, with `learnloop context add`. An example may use only recorded facts, the source's own example, or a hypothetical stated in the third person. Before you show the lesson, run `learnloop lint lessons/<file> --verify` and fix every error.
 4. **Register it.** One lesson teaches one skill; register that skill as one item with two to four retrieval prompts. If the skill is already on the map, run `learnloop add` with its id to convert it. A prompt asks the user to produce something (explain, predict, do), never to recognise it. Record a misconception the moment you spot it, and resolve it only on observed evidence, not because the user says they get it now.
 5. **Assess.** `learnloop start` before the user begins, with a `--rubric` for any independent or transfer task. `learnloop hint` each time you help. When they answer, `learnloop submit` their answer verbatim, run `learnloop grade`, then `learnloop record` with a grade that agrees with the verdict (see Gates). If `grade` says no grader is configured, tell the user how to set one up; do not grade it yourself and call it independent.
-6. **Close.** Run `learnloop status`, tell the user when their next review is due, and write learning records only where the gates allow.
+6. **Close.** Run `learnloop status`, then `learnloop graduate`. Graduate any ready target with the learner: `learnloop graduate <id>`. Tell the user when their next review is due, and write learning records only where the gates allow.
 
 Skip step 3 if the review in step 2 exposed decay. Repair that instead.
 
@@ -86,7 +94,7 @@ If your context was compacted or summarised, or you notice you no longer know wh
 </fieldset>
 ```
 
-Give every quiz two or more options, exactly one `data-correct`, and options of equal word count, with the correct one never the longest. Vary the position of the correct option. Link a stylesheet from `assets/`, link at least one external source, and cite paragraphs as `sources/<slug>.md ¶N`. `learnloop add --lesson` records whether the lesson is a guide or authored, and `learnloop stats` reports first-attempt results for each.
+Give every quiz two or more options, exactly one `data-correct`, and options of equal word count, with the correct one never the longest. Vary the position of the correct option. Link a stylesheet from `assets/`, link at least one external source, and cite paragraphs as `sources/<slug>.md ¶N`. Every `<section class="example">` carries `data-scenario="learner"` (with `data-context="1,3"`, ids of recorded facts), `"source"` (with a `sources/<slug>.md ¶N` reference) or `"hypothetical"` (third person, no "your" or "you are"). `learnloop add --lesson` records whether the lesson is a guide or authored, and `learnloop stats` reports first-attempt results for each.
 
 ## Is the teaching working
 

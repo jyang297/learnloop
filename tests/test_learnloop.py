@@ -2131,7 +2131,7 @@ class VerifyTests(LintWorkspace):
         self.assertEqual(v, ["lessons/clean.html: 0 checked, 0 supported, 0 unsupported, 0 incomplete"])
 
     def test_the_nothing_to_verify_note_keeps_json_output_valid(self):
-        self.page(self.RF.format(extra=""), '<section class="example"><p>Your case.</p></section>',
+        self.page(self.RF.format(extra=""), '<section class="example" data-scenario="hypothetical"><p>Suppose a team spaces its case.</p></section>',
                   self.PRACTICE, mode=self.GUIDE)
         self.checker("supported")
         r = self.verify("--json")
@@ -2142,12 +2142,12 @@ class VerifyTests(LintWorkspace):
         self.page(self.RF.format(extra="<p>See sources/s.md &para;1.</p>"),
                   '<blockquote cite="sources/s.md &para;2">Retrieval practice strengthens memory more than '
                   'rereading.</blockquote>',
-                  '<section class="example"><p>Your case: spacing a Friday review (sources/s.md &para;1).</p></section>',
+                  '<section class="example" data-scenario="source"><p>Spacing a Friday review (sources/s.md &para;1).</p></section>',
                   self.PRACTICE, mode=self.GUIDE)
         self.checker("supported")
         self.assertEqual(self.verify().returncode, 0)
         self.assertEqual(self.calls(), 1)
-        self.assertEqual(self.claims(), ["Your case: spacing a Friday review."])
+        self.assertEqual(self.claims(), ["Spacing a Friday review."])
 
     def test_an_authored_lesson_still_sends_references_inside_a_blockquote(self):
         self.page(self.RF.format(extra=""), '<blockquote cite="sources/s.md &para;2">Q <p>sources/s.md &para;2</p>'
@@ -2508,7 +2508,8 @@ class ModeLintWorkspace(LintWorkspace):
              "Long " + "words " * 45 + "end."]
     RF = ('<section class="read-first"><a href="https://example.com/book">Book, chapter 3</a>'
           '<p class="time">8 minutes</p><ol class="look-for"><li>What changes?</li><li>Why?</li></ol></section>')
-    EX = '<section class="example"><p>Your case: reviewing Friday flashcards.</p></section>'
+    EX = ('<section class="example" data-scenario="hypothetical">'
+          '<p>Suppose a team reviews Friday flashcards.</p></section>')
     GUIDE = 'data-mode="guide" data-source="book"'
 
     def setUp(self):
@@ -2623,7 +2624,7 @@ class GuideCheckTests(ModeLintWorkspace):
         self.assertEqual(self.lint().returncode, 1)
         self.guide(rf='<section class="read-first"><p class="time">5 min</p><ol class="look-for">'
                       "<li>a</li><li>b</li></ol></section>",
-                   ex='<section class="example"><a href="https://example.com/x">elsewhere</a></section>')
+                   ex='<section class="example" data-scenario="hypothetical"><a href="https://example.com/x">elsewhere</a></section>')
         self.assertEqual([m for m in self.messages("guide-read-first")],
                          ["section.read-first has no external http(s) link to the source"])
         self.guide(rf='<section class="read-first"><a href="https://e.com/x">x</a><a href="../r.html">y</a>'
@@ -2667,14 +2668,14 @@ class GuideCheckTests(ModeLintWorkspace):
                    f'<p><code>{big}</code></p><pre>{big}</pre><svg><text>{big}</text></svg>'
                    f"<blockquote>{big}</blockquote>",
                    rf=self.RF.replace("</section>", f"<p>{big}</p></section>"),
-                   ex=f'<section class="example"><p>{big}</p></section>',
+                   ex=f'<section class="example" data-scenario="hypothetical"><p>{big}</p></section>',
                    practice=self.practice(f"<p>{big}</p>"))
         self.assertEqual(self.messages("guide-prose"), [])
         self.guide(f"<p>{words(150)}</p><p>and one more word</p>")  # the same page plus real prose
         self.assertIn("guide-prose", self.checks())
 
     def test_total_length_warns_over_600_and_replaces_the_authored_limit(self):
-        ex = lambda n: f'<section class="example"><p>{"word " * n}</p></section>'  # noqa: E731
+        ex = lambda n: f'<section class="example" data-scenario="hypothetical"><p>{"word " * n}</p></section>'  # noqa: E731
         self.guide(ex=ex(1000))
         msg = self.messages("length")[0]
         base = int(re.match(r"(\d+) words", msg).group(1)) - 1000
@@ -2879,7 +2880,7 @@ class FillerTests(ModeLintWorkspace):
         self.assertEqual(len(self.messages("filler")), 2)
 
     def test_applies_to_guide_lessons_and_every_region(self):
-        self.guide(ex='<section class="example"><p>We will now see it.</p></section>')
+        self.guide(ex='<section class="example" data-scenario="hypothetical"><p>We will now see it.</p></section>')
         self.assertEqual(len(self.messages("filler")), 1)
         self.guide()
         self.assertEqual(self.messages("filler"), [])
@@ -2945,6 +2946,665 @@ class LessonModeStatsTests(ModeLintWorkspace):
         s = json.loads(self.run_cli("stats", "--json", day="2026-01-03").stdout)
         self.assertEqual(s["independent_first_attempt_by_mode"]["authored"],
                          {"numerator": 0, "denominator": 0, "rate": None})
+
+
+class ContextTests(Workspace):
+    def facts(self, day="2026-01-01"):
+        return json.loads(self.run_cli("context", "list", "--json", day=day).stdout)
+
+    def test_add_list_and_remove_round_trip(self):
+        self.assertIn("no context recorded", self.run_cli("context", "list").stdout)
+        self.assertIn("context 1 recorded", self.run_cli("context", "add", "I run a 12 person team").stdout)
+        self.run_cli("context", "add", "We deploy on Fridays", day="2026-01-05")
+        self.assertEqual([(f["n"], f["fact"], f["date"]) for f in self.facts()],
+                         [(1, "I run a 12 person team", "2026-01-01"), (2, "We deploy on Fridays", "2026-01-05")])
+        out = self.run_cli("context", "list").stdout
+        self.assertIn("1. I run a 12 person team", out)
+        self.run_cli("context", "remove", "1")
+        self.assertEqual([f["n"] for f in self.facts()], [2])
+
+    def test_ids_are_never_reused(self):
+        self.run_cli("context", "add", "a")
+        self.run_cli("context", "add", "b")
+        self.run_cli("context", "remove", "2")
+        self.run_cli("context", "add", "c")
+        self.assertEqual([f["n"] for f in self.facts()], [1, 3])
+
+    def test_bad_input_is_refused(self):
+        r = self.run_cli("context", "add", "   ", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("empty", r.stderr)
+        r = self.run_cli("context", "remove", "4", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no context fact 4", r.stderr)
+
+    def test_changes_are_journaled(self):
+        self.run_cli("context", "add", "I use a Mac")
+        self.run_cli("context", "remove", "1")
+        events = [json.loads(ln) for ln in (self.ws / "state" / "journal.jsonl").read_text().splitlines()]
+        texts = [e["text"] for e in events if e["event"] == "context"]
+        self.assertEqual(texts, ["#1: I use a Mac", "#1 removed: I use a Mac"])
+
+    def test_resume_mentions_context_only_when_it_exists(self):
+        self.assertNotIn("Learner context", self.run_cli("resume").stdout)
+        self.run_cli("context", "add", "I use a Mac")
+        self.run_cli("context", "add", "I know Python")
+        out = self.run_cli("resume").stdout
+        self.assertIn("Learner context: 2 fact(s) recorded", out)
+        self.assertIn("learnloop context list", out)
+
+
+class TargetWorkspace(MapWorkspace):
+    def target(self, *args, ok=True, day="2026-01-01"):
+        return self.run_cli("target", *args, day=day, ok=ok)
+
+    def targets(self, day="2026-01-01"):
+        return {t["id"]: t for t in json.loads(self.run_cli("target", "list", "--json", day=day).stdout)["targets"]}
+
+    def abc(self):
+        for i in ("a", "b", "c"):
+            self.plan(i)
+
+
+class TargetTests(TargetWorkspace):
+    def test_assumed_item_meets_an_independent_target_only(self):
+        self.abc()
+        self.run_cli("assume", "a", "--reason", "used it for years")
+        self.target("add", "t1", "--title", "T", "--items", "a")
+        self.target("add", "t2", "--title", "T", "--items", "a", "--level", "mastered")
+        self.target("add", "t3", "--title", "T", "--items", "b", "--capstone", "a")
+        got = self.targets()
+        self.assertEqual(got["t1"]["status"], "ready")
+        self.assertEqual(got["t2"]["status"], "open")
+        self.assertEqual(got["t3"]["status"], "open")
+
+    def test_capstone_only_target_is_not_reported_as_having_no_items(self):
+        self.abc()
+        self.target("add", "cap", "--title", "T", "--capstone", "c")
+        st = self.targets()["cap"]
+        self.assertEqual(st["status"], "open")
+        self.assertFalse(any("no items linked" in m for m in st["missing"]))
+        self.assertTrue(any("capstone c" in m for m in st["missing"]))
+
+    def test_no_targets_file_until_the_first_target(self):
+        self.abc()
+        self.assertFalse((self.ws / "state" / "targets.json").exists())
+        self.assertIn("no targets yet", self.target("list").stdout)
+        self.assertEqual(self.target("list").stdout.count("warning"), 0)
+        self.target("add", "site", "--title", "Ship the site", "--items", "a,b")
+        saved = json.loads((self.ws / "state" / "targets.json").read_text())
+        self.assertEqual(saved["targets"]["site"]["items"], ["a", "b"])
+        self.assertEqual(saved["targets"]["site"]["level"], "independent")
+
+    def test_add_validates_ids_and_duplicates(self):
+        self.abc()
+        r = self.target("add", "site", "--title", "T", "--items", "a,nope", ok=False)
+        self.assertIn("unknown item 'nope'", r.stderr)
+        r = self.target("add", "site", "--title", "T", "--capstone", "nope", ok=False)
+        self.assertIn("unknown item 'nope'", r.stderr)
+        r = self.target("add", "Bad Id", "--title", "T", ok=False)
+        self.assertIn("dash-case", r.stderr)
+        r = self.target("add", "site", ok=False)
+        self.assertIn("--title is required", r.stderr)
+        self.target("add", "site", "--title", "T", "--items", "a")
+        r = self.target("add", "site", "--title", "T", ok=False)
+        self.assertIn("already exists", r.stderr)
+        r = self.target("add", "other", "--title", "T", "--level", "expert", ok=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("other", self.targets())
+
+    def test_status_goes_from_open_to_ready_as_items_reach_the_level(self):
+        self.abc()
+        self.target("add", "site", "--title", "Ship the site", "--items", "a,b")
+        self.assertEqual(self.targets()["site"]["status"], "open")
+        self.pass_independent("a")
+        t = self.targets("2026-01-02")["site"]
+        self.assertEqual((t["status"], t["met"], t["total"]), ("open", 1, 2))
+        self.assertIn("1/2 items at independent", self.target("list", day="2026-01-02").stdout)
+        self.pass_independent("b")
+        t = self.targets("2026-01-02")["site"]
+        self.assertEqual((t["status"], t["met"]), ("ready", 2))
+
+    def test_a_target_with_no_items_is_open(self):
+        self.abc()
+        self.target("add", "site", "--title", "T")
+        self.assertEqual(self.targets()["site"]["status"], "open")
+
+    def test_mastered_level_needs_mastered_and_mastered_satisfies_independent(self):
+        self.plan("a")
+        self.plan("b")
+        self.target("add", "hard", "--title", "Hard", "--items", "a", "--level", "mastered")
+        self.target("add", "easy", "--title", "Easy", "--items", "a")
+        self.pass_independent("a")
+        t = self.targets("2026-01-02")
+        self.assertEqual((t["hard"]["status"], t["easy"]["status"]), ("open", "ready"))
+        shown = self.target("show", "hard", day="2026-01-02").stdout
+        self.assertIn("transfer pass", shown)
+        self.run_cli("record", "a", "--kind", "transfer", "--grade", "good", day="2026-01-03")
+        self.run_cli("record", "a", "--kind", "retrieval", "--grade", "good", day="2026-01-10")
+        t = self.targets("2026-01-10")
+        self.assertEqual((t["hard"]["status"], t["easy"]["status"]), ("ready", "ready"))
+
+    def test_capstone_must_be_met_and_need_not_be_linked(self):
+        self.abc()
+        self.target("add", "site", "--title", "T", "--items", "a", "--capstone", "c")
+        self.pass_independent("a")
+        t = self.targets("2026-01-02")["site"]
+        self.assertEqual(t["status"], "open")
+        self.assertIn("capstone c", "\n".join(t["missing"]))
+        self.assertIn("capstone c not met", self.target("list", day="2026-01-02").stdout)
+        self.pass_independent("c")
+        self.assertEqual(self.targets("2026-01-02")["site"]["status"], "ready")
+
+    def test_capstone_needs_a_grader_pass_when_a_grader_is_configured(self):
+        self.plan("a")
+        self.plan("cap")
+        self.grader("pass")
+        self.target("add", "site", "--title", "T", "--items", "a", "--capstone", "cap")
+        for i in ("a", "cap"):
+            self.run_cli("record", i, "--kind", "independent", "--grade", "good", day="2026-01-02")
+        self.assertEqual(self.targets("2026-01-02")["site"]["status"], "open")
+        self.start("independent", item="a")
+        self.submit(item="a")
+        self.run_cli("grade", "a")
+        self.run_cli("record", "a", "--grade", "good", day="2026-01-02")
+        self.start("independent", item="cap")
+        self.submit(item="cap")
+        self.run_cli("grade", "cap")
+        self.run_cli("record", "cap", "--grade", "good", day="2026-01-02")
+        self.assertEqual(self.targets("2026-01-02")["site"]["status"], "ready")
+
+    def test_show_names_what_each_item_still_needs(self):
+        self.abc()
+        self.add("d")
+        self.target("add", "site", "--title", "Ship the site", "--items", "a,d")
+        out = self.target("show", "site").stdout
+        self.assertIn("site: Ship the site", out)
+        self.assertIn("status: open", out)
+        self.assertIn("- a: planned", out)
+        self.assertIn("not taught yet", out)
+        self.assertIn("- d: taught", out)
+        self.assertIn("independent pass (own work, at most 1 hint)", out)
+
+    def test_link_edits_items_level_and_capstone(self):
+        self.abc()
+        self.target("add", "site", "--title", "T", "--items", "a")
+        self.target("link", "site", "--add", "b,c", "--remove", "a", "--level", "mastered", "--capstone", "c")
+        t = json.loads((self.ws / "state" / "targets.json").read_text())["targets"]["site"]
+        self.assertEqual((t["items"], t["level"], t["capstone"]), (["b", "c"], "mastered", "c"))
+        self.target("link", "site", "--no-capstone")
+        t = json.loads((self.ws / "state" / "targets.json").read_text())["targets"]["site"]
+        self.assertIsNone(t["capstone"])
+        self.assertIn("is not linked", self.target("link", "site", "--remove", "a", ok=False).stderr)
+        self.assertIn("unknown item", self.target("link", "site", "--add", "zz", ok=False).stderr)
+        self.assertIn("unknown target", self.target("link", "nope", "--add", "a", ok=False).stderr)
+        self.assertIn("contradict", self.target("link", "site", "--capstone", "a", "--no-capstone", ok=False).stderr)
+
+    def test_list_warns_about_empty_targets_and_unserved_items(self):
+        self.abc()
+        self.target("add", "site", "--title", "T", "--items", "a")
+        self.target("add", "empty", "--title", "Nothing yet")
+        out = self.target("list").stdout
+        self.assertIn("warning: target 'empty' has no items", out)
+        self.assertIn("warning: items that serve no target: b, c", out)
+        data = json.loads(self.run_cli("target", "list", "--json").stdout)
+        self.assertEqual((data["targets_without_items"], data["items_serving_no_target"]), (["empty"], ["b", "c"]))
+
+    def test_remove_deletes_the_target(self):
+        self.abc()
+        self.target("add", "site", "--title", "T", "--items", "a")
+        self.target("remove", "site")
+        self.assertEqual(self.targets(), {})
+        self.assertIn("unknown target", self.target("remove", "site", ok=False).stderr)
+
+    def test_target_changes_are_journaled(self):
+        self.abc()
+        self.target("add", "site", "--title", "T", "--items", "a")
+        self.target("link", "site", "--add", "b")
+        self.target("remove", "site")
+        self.assertEqual([e["event"] for e in self.journal_events()].count("target"), 3)
+
+    def test_next_ends_with_a_line_for_each_ready_target(self):
+        self.abc()
+        self.target("add", "site", "--title", "T", "--items", "a")
+        self.assertNotIn("Ready to graduate", self.run_cli("next", day="2026-01-02").stdout)
+        self.pass_independent("a")
+        out = self.run_cli("next", day="2026-01-02").stdout.splitlines()
+        self.assertEqual(out[-1], "Ready to graduate: site (learnloop graduate site)")
+
+    def test_a_decayed_item_keeps_a_target_from_being_ready(self):
+        self.plan("a")
+        self.target("add", "site", "--title", "T", "--items", "a")
+        self.pass_independent("a")
+        self.run_cli("record", "a", "--kind", "retrieval", "--grade", "again", day="2026-01-10")
+        t = self.targets("2026-01-10")["site"]
+        self.assertEqual(t["status"], "open")
+        self.assertIn("decayed", "\n".join(t["missing"]))
+
+
+class GraduateTests(TargetWorkspace):
+    def ready_site(self):
+        self.abc()
+        self.target("add", "site", "--title", "Ship the site", "--items", "a,b", "--capstone", "c")
+        for i in ("a", "b", "c"):
+            self.run_cli("start", i, "--kind", "independent", "--task", f"do {i}", "--rubric", "r", day="2026-01-02")
+            self.run_cli("record", i, "--grade", "good", "--note", f"did {i}", day="2026-01-02")
+
+    def grad(self, *args, ok=True, day="2026-01-02"):
+        return self.run_cli("graduate", *args, ok=ok, day=day)
+
+    def test_no_targets_says_so_and_exits_zero(self):
+        self.abc()
+        r = self.grad()
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("no targets defined", r.stdout)
+        self.assertIn("learnloop target add", r.stdout)
+
+    def test_open_target_prints_what_is_missing_and_exits_one(self):
+        self.abc()
+        self.target("add", "site", "--title", "T", "--items", "a,b")
+        self.pass_independent("a")
+        r = self.grad("site", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not ready to graduate", r.stdout)
+        self.assertIn("b is planned", r.stdout)
+        self.assertNotIn("a is", r.stdout)
+        self.assertFalse((self.ws / "graduations").exists())
+
+    def test_a_ready_target_graduates_and_writes_the_report(self):
+        self.ready_site()
+        self.run_cli("misconception", "add", "a", "a closure copies the value")
+        r = self.grad("site")
+        self.assertIn("graduated 'site' on 2026-01-02", r.stdout)
+        self.assertIn("graduations/site.md", r.stdout)
+        report = (self.ws / "graduations" / "site.md").read_text()
+        for needle in ("# Graduation: Ship the site", "2026-01-02", "### a: A", "- Level: independent",
+                       "2026-01-02, independent/good, 0 hint(s), graded by teacher", "## Capstone",
+                       "Capstone attempt: do c: did c", "Open misconception 1: a closure copies the value"):
+            self.assertIn(needle, report)
+        targets = json.loads((self.ws / "state" / "targets.json").read_text())["targets"]
+        self.assertEqual(targets["site"]["graduated"], "2026-01-02")
+        self.assertIn("graduate", [e["event"] for e in self.journal_events()])
+        self.assertEqual(self.targets("2026-01-02")["site"]["status"], "graduated")
+
+    def test_the_report_includes_the_grader_verdict_for_the_capstone(self):
+        self.plan("cap")
+        self.grader("pass")
+        self.target("add", "site", "--title", "T", "--items", "cap", "--capstone", "cap")
+        self.start("independent", item="cap")
+        self.submit(item="cap")
+        self.run_cli("grade", "cap")
+        self.run_cli("record", "cap", "--grade", "good", day="2026-01-02")
+        self.grad("site")
+        report = (self.ws / "graduations" / "site.md").read_text()
+        self.assertIn("Grader verdict: pass by grader:", report)
+
+    def test_graduating_again_prints_the_date_and_rewrites_nothing(self):
+        self.ready_site()
+        self.grad("site")
+        path = self.ws / "graduations" / "site.md"
+        path.write_text("edited")
+        r = self.grad("site", day="2026-02-01")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("graduated on 2026-01-02", r.stdout)
+        self.assertEqual(path.read_text(), "edited")
+        self.assertEqual(json.loads((self.ws / "state" / "targets.json").read_text())["targets"]["site"]["graduated"],
+                         "2026-01-02")
+
+    def test_report_counts_graduated_targets_and_says_when_all_are(self):
+        self.ready_site()
+        self.target("add", "later", "--title", "Later", "--items", "a", "--level", "mastered")
+        out = self.grad().stdout
+        self.assertIn("site: ready", out)
+        self.assertIn("later: open", out)
+        self.assertIn("missing: a is independent", out)
+        self.assertTrue(out.strip().endswith("0 of 2 targets graduated"))
+        self.grad("site")
+        self.assertTrue(self.grad().stdout.strip().endswith("1 of 2 targets graduated"))
+        self.target("remove", "later")
+        out = self.grad().stdout
+        self.assertIn("all targets graduated", out)
+        self.assertTrue(out.strip().endswith("1 of 1 targets graduated"))
+
+    def test_report_as_json(self):
+        self.ready_site()
+        data = json.loads(self.grad("--json").stdout)
+        self.assertEqual((data["graduated"], data["total"], data["all_graduated"]), (0, 1, False))
+        self.assertEqual(data["targets"][0]["status"], "ready")
+
+    def test_slipped_items_are_listed_and_the_target_stays_graduated(self):
+        self.ready_site()
+        self.grad("site")
+        self.run_cli("record", "a", "--kind", "retrieval", "--grade", "again", day="2026-01-10")
+        out = self.target("list", day="2026-01-10").stdout
+        self.assertIn("graduated, 1 item(s) slipped since", out)
+        self.assertIn("slipped since graduating: a", self.target("show", "site", day="2026-01-10").stdout)
+        t = self.targets("2026-01-10")["site"]
+        self.assertEqual((t["status"], t["slipped"]), ("graduated", ["a"]))
+        self.assertIn("1 of 1 targets graduated", self.grad(day="2026-01-10").stdout)
+
+    def test_unknown_target_is_refused(self):
+        self.abc()
+        self.target("add", "site", "--title", "T")
+        self.assertIn("unknown target 'nope' (known: site)", self.grad("nope", ok=False).stderr)
+
+
+class PreparedTests(MapWorkspace):
+    def lesson(self, name="p.html"):
+        (self.ws / "lessons" / name).write_text(
+            '<main data-mode="authored" data-gap="x"><a href="https://example.com/x">x</a></main>')
+        return f"lessons/{name}"
+
+    def prepare(self, item="closures", lesson=None, ok=True, q=("What?",), a=("That.",)):
+        args = ["prepare", item, "--lesson", lesson or self.lesson()]
+        for question, answer in zip(q, a):
+            args += ["--q", question, "--a", answer]
+        return self.run_cli(*args, ok=ok)
+
+    def test_prepare_stores_material_and_changes_nothing_else(self):
+        self.plan("closures")
+        r = self.prepare()
+        self.assertIn("prepared 'closures'", r.stdout)
+        item = self.item("closures")
+        self.assertEqual(item["prepared"]["lesson"], "lessons/p.html")
+        self.assertEqual(item["prepared"]["prompts"], [{"q": "What?", "a": "That."}])
+        self.assertEqual((item["planned"], item["srs"], item["lesson"], item["prompts"]), (True, None, None, []))
+        self.assertEqual(item["gates"]["level"], "planned")
+        self.assertIn("prepare", [e["event"] for e in self.journal_events()])
+
+    def test_prepare_again_replaces_the_material(self):
+        self.plan("closures")
+        self.prepare(q=("One?", "Two?"), a=("1", "2"))
+        self.prepare(lesson=self.lesson("q.html"), q=("New?",), a=("new",))
+        item = self.item("closures")
+        self.assertEqual(item["prepared"]["lesson"], "lessons/q.html")
+        self.assertEqual(item["prepared"]["prompts"], [{"q": "New?", "a": "new"}])
+
+    def test_prepare_is_validated_like_add(self):
+        self.plan("closures")
+        self.assertIn("lesson file not found", self.prepare(lesson="lessons/none.html", ok=False).stderr)
+        self.assertIn("every --q needs a matching --a",
+                      self.run_cli("prepare", "closures", "--lesson", self.lesson(), "--q", "x", ok=False).stderr)
+        self.assertIn("--lesson is required", self.run_cli("prepare", "closures", "--q", "x", "--a", "y", ok=False).stderr)
+        self.assertIn("unknown item", self.prepare("nope", ok=False).stderr)
+        self.assertNotIn("prepared", self.item("closures"))
+
+    def test_prepare_is_refused_on_a_taught_item(self):
+        self.add("closures")
+        r = self.prepare(ok=False)
+        self.assertIn("already taught", r.stderr)
+
+    def test_add_uses_the_prepared_lesson_and_prompts_then_drops_the_block(self):
+        self.plan("closures", requires=None, why="core")
+        self.prepare()
+        r = self.run_cli("add", "closures")
+        self.assertIn("used the prepared material", r.stdout)
+        item = self.item("closures")
+        self.assertNotIn("prepared", item)
+        self.assertNotIn("planned", item)
+        self.assertEqual((item["lesson"], item["prompts"], item["lesson_mode"]),
+                         ("lessons/p.html", [{"q": "What?", "a": "That."}], "authored"))
+        self.assertEqual(item["srs"]["due"], "2026-01-02")
+
+    def test_explicit_flags_override_the_prepared_material(self):
+        self.plan("closures")
+        self.plan("other")
+        self.prepare()
+        self.prepare("other")
+        self.run_cli("add", "closures", "--lesson", self.lesson("own.html"))
+        item = self.item("closures")
+        self.assertEqual((item["lesson"], item["prompts"]), ("lessons/own.html", [{"q": "What?", "a": "That."}]))
+        self.run_cli("add", "other", "--q", "Mine?", "--a", "Yes.")
+        item = self.item("other")
+        self.assertEqual((item["lesson"], item["prompts"]), ("lessons/p.html", [{"q": "Mine?", "a": "Yes."}]))
+        self.assertNotIn("prepared", item)
+
+    def test_map_next_and_status_mark_prepared_items(self):
+        self.plan("closures")
+        self.plan("plain")
+        self.prepare()
+        self.assertIn("[planned, lesson prepared]", self.run_cli("map").stdout)
+        nxt = self.run_cli("next").stdout
+        self.assertIn("closures: Closures (unlocks 0) [planned, lesson prepared]", nxt)
+        self.assertNotIn("plain: Plain (unlocks 0) [planned, lesson prepared]", nxt)
+        status = self.run_cli("status").stdout
+        self.assertIn("planned, lesson prepared", status)
+        self.assertEqual(sum("lesson prepared" in ln for ln in self.run_cli("map").stdout.splitlines()), 1)
+        rows = {r["id"]: r for r in json.loads(self.run_cli("status", "--json").stdout)}
+        self.assertTrue(rows["closures"]["lesson_prepared"])
+        self.assertNotIn("lesson_prepared", rows["plain"])
+
+    def test_show_includes_the_prepared_prompts(self):
+        self.plan("closures")
+        self.prepare()
+        self.assertEqual(self.item("closures")["prepared"]["prompts"][0]["q"], "What?")
+
+    def test_lint_does_not_warn_that_a_prepared_lesson_is_unregistered(self):
+        self.plan("closures")
+        lesson = self.lesson()
+        (self.ws / "assets" / "style.css").write_text("body{}")
+        r = self.run_cli("lint", lesson, "--json", ok=False)
+        before = [f["check"] for f in json.loads(r.stdout)]
+        self.assertIn("registered", before)
+        self.prepare(lesson=lesson)
+        r = self.run_cli("lint", lesson, "--json", ok=False)
+        self.assertNotIn("registered", [f["check"] for f in json.loads(r.stdout)])
+
+
+class StageTests(TargetWorkspace):
+    def stage(self, day="2026-01-01", *flags):
+        return self.run_cli("stage", *flags, day=day)
+
+    def data(self, day="2026-01-01"):
+        return json.loads(self.stage(day, "--json").stdout)
+
+    def mission(self):
+        (self.ws / "MISSION.md").write_text("# Mission\n\n## Why\nTo ship.\n")
+
+    def test_an_empty_workspace_is_cold_start_with_a_checklist(self):
+        out = self.stage().stdout
+        self.assertEqual(out.splitlines()[0], "Stage: cold-start")
+        self.assertIn("[ ] MISSION.md is missing: interview the learner", out)
+        self.assertIn("[ ] the map has no items: propose a map", out)
+        self.assertIn("[ ] placement is not settled", out)
+        self.assertIn("learnloop placement skip --reason", out)
+        self.assertIn("advice: no targets are defined", out)
+        self.assertIn("advice: no source has a qualifying tier", out)
+
+    def test_each_missing_piece_clears_independently(self):
+        self.mission()
+        self.plan("a")
+        out = self.stage().stdout
+        self.assertIn("[x] MISSION.md exists", out)
+        self.assertIn("[x] the map has items", out)
+        self.assertIn("[ ] placement is not settled", out)
+        self.assertEqual(self.data()["stage"], "cold-start")
+
+    def test_placement_is_settled_by_evidence_an_assumption_a_taught_item_or_a_skip(self):
+        self.mission()
+        self.plan("a")
+        self.assertEqual(self.data()["stage"], "cold-start")
+        self.run_cli("assume", "a", "--reason", "claimed")
+        self.assertNotEqual(self.data()["stage"], "cold-start")
+        self.run_cli("assume", "a", "--clear")
+        self.assertEqual(self.data()["stage"], "cold-start")
+        self.run_cli("start", "a", "--kind", "independent", "--task", "t", "--rubric", "r")
+        self.run_cli("record", "a", "--grade", "again")
+        self.assertNotEqual(self.data()["stage"], "cold-start")
+
+    def test_a_taught_item_settles_placement(self):
+        self.mission()
+        self.add("closures")
+        self.assertNotEqual(self.data()["stage"], "cold-start")
+
+    def test_placement_skip_records_reason_date_and_journal(self):
+        self.mission()
+        self.plan("a")
+        self.assertIn("--reason is required", self.run_cli("placement", "skip", ok=False).stderr)
+        self.run_cli("placement", "skip", "--reason", "complete beginner")
+        cfg = json.loads((self.ws / "state" / "config.json").read_text())
+        self.assertEqual(cfg["placement_skipped"], {"reason": "complete beginner", "date": "2026-01-01"})
+        self.assertIn("placement", [e["event"] for e in self.journal_events()])
+        self.assertEqual(self.data()["stage"], "continue")
+        self.assertNotIn("grader", cfg)
+
+    def test_advice_goes_away_when_there_are_targets_and_a_qualifying_source(self):
+        self.plan("a")
+        self.target("add", "t", "--title", "T", "--items", "a")
+        (self.ws / "sources" / "s.md").write_text(SOURCE_FILE.format(trust="reviewed"))
+        self.assertEqual(self.data()["advice"], [])
+
+    def test_review_when_something_is_due_or_decayed(self):
+        self.mission()
+        self.add("closures")
+        self.assertNotEqual(self.data("2026-01-01")["stage"], "review")
+        d = self.data("2026-01-02")
+        self.assertEqual(d["stage"], "review")
+        self.assertIn("closures", d["reasons"][0])
+
+    def test_continue_when_something_is_ready_or_in_repair(self):
+        self.mission()
+        self.plan("a")
+        self.run_cli("placement", "skip", "--reason", "beginner")
+        d = self.data()
+        self.assertEqual(d["stage"], "continue")
+        self.assertIn("a", d["reasons"][0])
+
+    def test_graduate_when_a_target_is_ready_and_nothing_else_is_pending(self):
+        self.mission()
+        self.plan("a")
+        self.target("add", "site", "--title", "T", "--items", "a")
+        self.pass_independent("a")
+        out = self.stage("2026-01-02").stdout
+        self.assertTrue(out.startswith("Stage: graduate"))
+        self.assertTrue(out.strip().endswith("Ready to graduate: site (learnloop graduate site)"))
+
+    def test_ready_targets_are_listed_whatever_the_stage(self):
+        self.mission()
+        self.plan("a")
+        self.plan("b")
+        self.target("add", "site", "--title", "T", "--items", "a")
+        self.pass_independent("a")
+        out = self.stage("2026-01-02").stdout
+        self.assertTrue(out.startswith("Stage: continue"))
+        self.assertIn("Ready to graduate: site", out)
+        out = self.stage("2026-01-03").stdout
+        self.assertTrue(out.startswith("Stage: review"))
+        self.assertIn("Ready to graduate: site", out)
+        self.assertEqual(self.data("2026-01-03")["ready_targets"], ["site"])
+
+    def test_maintain_when_every_target_is_graduated(self):
+        self.mission()
+        self.plan("a")
+        self.target("add", "site", "--title", "T", "--items", "a")
+        self.pass_independent("a")
+        self.run_cli("graduate", "site", day="2026-01-02")
+        self.assertEqual(self.data("2026-01-02")["stage"], "maintain")
+
+    def test_continue_with_a_note_when_the_map_is_blocked(self):
+        self.mission()
+        self.plan("a")
+        self.plan("b", requires="a")
+        self.run_cli("placement", "skip", "--reason", "x")
+        self.run_cli("assume", "a", "--reason", "known")
+        self.run_cli("requires", "b", "--add", "a")
+        self.plan("c", requires="b")
+        self.run_cli("assume", "b", "--reason", "known too")
+        self.run_cli("assume", "c", "--reason", "and this")
+        d = self.data()
+        self.assertEqual(d["stage"], "continue")
+        self.assertIn("blocked", d["reasons"][0])
+
+    def test_resume_starts_with_the_stage_and_keeps_the_rest(self):
+        self.mission()
+        self.plan("a")
+        lines = self.run_cli("resume").stdout.splitlines()
+        self.assertEqual(lines[0], "Stage: cold-start")
+        self.assertTrue(lines[1].startswith("# learnloop resume"))
+        self.assertIn("## Mission", lines)
+        self.run_cli("placement", "skip", "--reason", "x")
+        self.target("add", "site", "--title", "T", "--items", "a")
+        self.pass_independent("a")
+        out = self.run_cli("resume", day="2026-01-02").stdout
+        self.assertEqual(out.splitlines()[0], "Stage: graduate")
+        self.assertIn("Ready to graduate: site (learnloop graduate site)", out)
+
+
+class ExampleRuleTests(ModeLintWorkspace):
+    def ex(self, scenario, inner, context=None):
+        attrs = "" if scenario is None else f' data-scenario="{scenario}"'
+        if context is not None:
+            attrs += f' data-context="{context}"'
+        return f'<section class="example"{attrs}>{inner}</section>'
+
+    def errors(self, check):
+        return self.messages(check)
+
+    def test_a_missing_or_invalid_scenario_is_an_error(self):
+        self.guide(ex=self.ex(None, "<p>Suppose a team.</p>"))
+        msg = self.errors("example-scenario")
+        self.assertEqual(len(msg), 1)
+        self.assertIn("data-scenario must be one of learner, hypothetical, source (found none)", msg[0])
+        self.guide(ex=self.ex("invented", "<p>Suppose a team.</p>"))
+        self.assertIn('(found "invented")', self.errors("example-scenario")[0])
+        self.assertIn(("error", "example-scenario"), self.found())
+
+    def test_a_learner_example_needs_context_ids_that_exist(self):
+        self.run_cli("context", "add", "I run a 12 person team")
+        self.run_cli("context", "add", "We deploy on Fridays")
+        self.guide(ex=self.ex("learner", "<p>Your team of 12 deploys on Fridays.</p>", "1,2"))
+        self.assertEqual(self.checks(), [])
+        self.guide(ex=self.ex("learner", "<p>Your team.</p>"))
+        self.assertIn("needs data-context", self.errors("example-context")[0])
+        self.guide(ex=self.ex("learner", "<p>Your team.</p>", "1,9"))
+        self.assertEqual(len(self.errors("example-context")), 1)
+        self.assertIn("context 9", self.errors("example-context")[0])
+        self.guide(ex=self.ex("learner", "<p>Your team.</p>", "one"))
+        self.assertIn("comma-separated list of context ids", self.errors("example-context")[0])
+
+    def test_a_removed_context_fact_breaks_the_examples_that_cite_it(self):
+        self.run_cli("context", "add", "I run a 12 person team")
+        self.guide(ex=self.ex("learner", "<p>Your team.</p>", "1"))
+        self.assertEqual(self.checks(), [])
+        self.run_cli("context", "remove", "1")
+        self.assertEqual(len(self.errors("example-context")), 1)
+
+    def test_a_source_example_needs_a_source_reference(self):
+        self.guide(ex=self.ex("source", "<p>The book reviews flashcards on Friday (sources/book.md &para;1).</p>"))
+        self.assertEqual(self.checks(), [])
+        self.guide(ex=self.ex("source", "<p>The book reviews flashcards on Friday.</p>"))
+        self.assertIn("needs a sources/<slug>.md", self.errors("example-source")[0])
+        self.assertIn(("error", "example-source"), self.found())
+
+    def test_a_source_reference_in_a_link_counts(self):
+        self.guide(ex=self.ex("source", '<p>See <a href="sources/book.md &para;1">the book</a>.</p>'))
+        self.assertEqual(self.errors("example-source"), [])
+
+    def test_a_hypothetical_example_must_not_address_the_learner(self):
+        want = ('a hypothetical example must not state facts about the learner; describe the scenario in the '
+                'third person ("suppose a team ...")')
+        for text in ("Your team deploys on Fridays.", "You're on call.", "You are on call.", "YOUR team.",
+                     "If you\u2019re on call, page them."):
+            self.guide(ex=self.ex("hypothetical", f"<p>{text}</p>"))
+            self.assertEqual(self.errors("example-hypothetical"), [want], text)
+            self.assertIn(("error", "example-hypothetical"), self.found())
+
+    def test_a_third_person_hypothetical_is_clean(self):
+        self.guide(ex=self.ex("hypothetical", "<p>Suppose a team deploys on Fridays. Youth teams differ.</p>"))
+        self.assertEqual(self.checks(), [])
+
+    def test_every_example_section_is_checked(self):
+        self.guide(ex=self.ex("hypothetical", "<p>Suppose a team.</p>") + self.ex("hypothetical", "<p>Your team.</p>"))
+        self.assertEqual(len(self.errors("example-hypothetical")), 1)
+        self.assertEqual(self.errors("example-scenario"), [])
+        self.guide(ex=self.ex("hypothetical", "<p>Suppose a team.</p>") + self.ex(None, "<p>Another.</p>"))
+        self.assertIn("example 2:", self.errors("example-scenario")[0])
+
+    def test_the_rule_applies_to_authored_lessons_and_other_sections_are_free(self):
+        self.page(self.CITE, '<section class="practice"><p>Your own situation.</p></section>')
+        self.assertEqual(self.errors("example-scenario"), [])
+        self.page(self.CITE, self.ex(None, "<p>Suppose.</p>"))
+        self.assertEqual(len(self.errors("example-scenario")), 1)
 
 
 if __name__ == "__main__":
