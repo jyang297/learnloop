@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/ABSOLUTE/PATH/TO/learnloop/adapters/learnloop-resume-hook.sh",
+            "timeout": 15,
+            "statusMessage": "Restoring learnloop briefing"
+          }
+        ]
+      }
+    ]
+  }
+}
