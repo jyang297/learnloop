@@ -1,6 +1,6 @@
 # learnloop
 
-A learning pipeline that runs in any coding agent: pi, Codex CLI, opencode, Claude Code. It is Matt Pocock's [`teach`](https://github.com/mattpocock/skills) skill plus nine things `teach` leaves to the model's judgement or memory:
+A learning pipeline that runs in any coding agent: pi, Codex CLI, opencode, Claude Code. It is Matt Pocock's [`teach`](https://github.com/mattpocock/skills) skill plus ten things `teach` leaves to the model's judgement or memory:
 
 | Addition | What it does | Owned by |
 |---|---|---|
@@ -11,7 +11,8 @@ A learning pipeline that runs in any coding agent: pi, Codex CLI, opencode, Clau
 | Session memory | Journals events as they happen and rebuilds a briefing from files, so compaction or a crashed session loses nothing | `learnloop resume`, `start`, `hint`, `log` |
 | Independent grading | A fresh, isolated model process judges the learner's verbatim answer against a rubric fixed before they answered, so the teacher does not grade its own lesson | `learnloop submit`, `grade`, `config` |
 | Competency map | Lays out what the mission requires and in what order, finds where the learner already is (placement), and says what is ready to teach | `learnloop plan`, `requires`, `assume`, `next`, `map` |
-| Lesson linter | Checks each lesson for citations, source references that resolve, working links, equal-length quiz options and recognition-only prompts. `--verify` has the grader check that each cited paragraph supports its claim | `learnloop lint` |
+| Lesson linter | Checks each lesson for citations, source references that resolve, verbatim quotations, filler phrases, working links, equal-length quiz options and recognition-only prompts. `--verify` has the grader check that each claim the agent authored is supported by the paragraph it cites | `learnloop lint` |
+| Source tiers and lesson modes | Labels each source `official`, `canonical`, `practitioner` or `unvetted`, and holds lessons to a mode: a guide to a qualifying source, or an authored lesson with a stated gap | `learnloop source`, `ingest`, `lint` |
 | Outcome statistics | Delayed retention, transfer and first-attempt pass rates, hints, time to independence and items that need attention, all computed from recorded evidence | `learnloop stats` |
 
 ## Why it is portable
@@ -50,6 +51,7 @@ learnloop status     # level and next review per item, plus a progress line
 learnloop next       # what to teach next: repair, ready, blocked
 learnloop map        # the competency map in prerequisite order (--mermaid for a graph)
 learnloop lint       # check lessons (--verify: does each cited paragraph support its claim?)
+learnloop source list  # ingested sources with their tiers (source tier <slug> <tier> --reason "..")
 learnloop stats      # retention, transfer, hints, items needing attention
 ```
 
@@ -62,6 +64,12 @@ learnloop assume basics --reason "stated 5 years of JS"   # known without eviden
 learnloop add closures --lesson lessons/0001-closures.html --q ".." --a ".."  # converts a planned item
 learnloop requires closures --add scope --remove basics
 ```
+
+## Guide lessons and authored lessons
+
+An AI agent that must back every claim with a citation will paraphrase its source sentence by sentence, because that is the cheapest way to pass the check. The learner then reads a restatement of a book that is free, illustrated, more complete and written by an expert. learnloop splits the work instead. When a qualifying source exists, the source explains and the learner reads it directly. The lesson does what a source cannot: it says what to read and what to look for, works one example in the learner's own situation, targets their open misconceptions, and gives practice with feedback.
+
+Every lesson declares a mode on its root element. A **guide** (`data-mode="guide" data-source="<slug>"`) names a source whose tier is `official`, `canonical` or `practitioner`, and lint holds it to a short length and a small budget of its own prose. An **authored** lesson (`data-mode="authored" data-gap="<why>"`) is for the case where no qualifying source covers the skill, and its claims go through `--verify`. Whether a source is good enough is decided once, by its tier, set with `learnloop source tier` and agreed with the learner. No model call compares a lesson with its source. [LESSONS.md](skill/learnloop/LESSONS.md) has the markup and the density rules.
 
 ## Configuring a grader
 
@@ -95,7 +103,7 @@ AGENTS.md            tells any agent how to start a session
 state/items.json     items, prerequisites, retrieval prompts, evidence, schedule, open attempts (CLI-owned)
 state/journal.jsonl  append-only log of what happened, read by `resume` (CLI-owned)
 state/config.json    optional, holds the grader command (`learnloop config`)
-sources/             ingested source text with numbered paragraphs
+sources/             ingested source text with numbered paragraphs, front matter holds the tier
 export/              Obsidian notes and anki.tsv
 ```
 
@@ -104,7 +112,8 @@ export/              Obsidian notes and anki.tsv
 ```
 skill/learnloop/SKILL.md        entry point, read by the agent
 skill/learnloop/GATES.md        evidence kinds, grades, levels
-skill/learnloop/SOURCES.md      ingesting and citing
+skill/learnloop/LESSONS.md      guide and authored lessons, quoting, density
+skill/learnloop/SOURCES.md      ingesting, tiers and citing
 skill/learnloop/teach/          vendored copy of teach (MIT), see UPSTREAM
 skill/learnloop/scripts/        the CLI
 tools/sync-teach.sh             re-vendor teach from upstream
@@ -130,6 +139,10 @@ tests/                          python3 -m unittest discover -s tests
 - `requires` and `plan` refuse unknown ids, self reference and cycles.
 - A cold attempt on a planned item is placement. It leaves the map only when the result would be `independent` under the usual hint and grader rules; a failed attempt keeps its evidence and does not count against the item.
 - `assume` is only for planned items. An assumed item is never reported as mastered.
+- A source has a tier: `official`, `canonical`, `practitioner` or `unvetted` (the default at ingest). A qualifying tier needs a stated reason and sets `trust: reviewed`. Files with no tier count as `practitioner` if `trust: reviewed`, and as `unvetted` otherwise. `source tier` rewrites only the front matter.
+- A lesson declares `data-mode`. A guide must name a qualifying source, send the learner to it (`section.read-first` with an external link, a `.time` and at least two `.look-for` questions), end in `section.practice`, and keep its own prose to 150 words and the whole lesson to 600. An authored lesson must state its gap, and three or more references to `official` or `canonical` sources make it an error.
+- A `blockquote` with `cite="sources/<slug>.md ¶N"` must be verbatim from that paragraph. Quotations over 40 words, or more than three in a lesson, warn. A list of stock phrases (hedging about proof, throat clearing, a lesson narrating itself, empty emphasis) is an error in prose.
+- `lint --verify` sends only claims the agent authored: in a guide, references inside the read-first block and quotations are skipped, and a lesson with nothing left makes no model call. An unsupported claim is fixed by deleting it or quoting the source.
 - Obsidian export skips planned items and writes `MAP.md` with the Mermaid graph when a map exists. It skips items with no independent pass unless `--all`, which flags them. Its evidence table shows who graded each attempt.
 
 ## Measuring whether it works
@@ -142,6 +155,7 @@ tests/                          python3 -m unittest discover -s tests
 - **Mean hints per assessed attempt.** Hints divided by attempts, over `independent` and `transfer` evidence.
 - **Days from taught to independent.** The median, over items that have both, of the days from the item's `created` date to its first counted independent pass. Items that were placed out of (the CLI stores a `placed` date on them; data from before that field exists counts as not placed) are skipped, because they were never taught.
 - **Grading.** The share of `independent` and `transfer` evidence graded by the independent grader rather than the teacher, and the number of overrides.
+- **By lesson mode.** The independent first-attempt rate again, split by the mode recorded when the lesson was registered with `learnloop add --lesson` (`guide`, `authored`, or `unknown` for items with no recorded mode). Each prints its own numerator and denominator.
 - **Counts per level.** The same progress line as `learnloop status`.
 - **Needs attention**, one line per item and reason, each with a suggestion: a leech (3 or more lapses: split the item or reteach it), too easy (4 or more retrievals, all `easy`, no lapses: a harder prompt or a transfer task), a taught item with no retrieval prompts, an item with only one, a stalled item (taught 14 or more days ago, never attempted independently) and a decayed item. Leeches also appear under "Repair first" in `learnloop next`.
 

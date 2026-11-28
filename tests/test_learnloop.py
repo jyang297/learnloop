@@ -1661,12 +1661,17 @@ class LintWorkspace(Workspace):
         (self.ws / "sources" / "s.md").write_text(SOURCE_FILE.format(trust="reviewed"))
         (self.ws / "sources" / "u.md").write_text(SOURCE_FILE.format(trust="unreviewed"))
 
-    def page(self, *parts, css=None, name="clean.html", register="closures"):
+    AUTHORED = 'data-mode="authored" data-gap="no qualifying source covers this"'
+
+    def page(self, *parts, css=None, name="clean.html", register="closures", mode=AUTHORED):
+        """Write a lesson. `mode` is the attribute text on the root <main>; None writes an old-style
+        lesson with no root element and no data-mode."""
         css = self.CSS if css is None else css
         path = self.ws / "lessons" / name
         path.parent.mkdir(parents=True, exist_ok=True)
+        body = "".join(parts) if mode is None else f"<main {mode}>" + "".join(parts) + "</main>"
         path.write_text(f"<!doctype html><html><head><title>T</title>{css}</head><body>"
-                        + "".join(parts) + "</body></html>")
+                        + body + "</body></html>")
         if register:
             self.set_lesson(register, f"lessons/{name}")
         return path
@@ -2096,6 +2101,62 @@ class VerifyTests(LintWorkspace):
         self.assertEqual(re.findall(r"^PAIR (\d+)$", self.saved.read_text(), re.M), ["1"])
 
 
+    def test_unsupported_message_names_the_only_two_fixes(self):
+        self.page(self.CITE, "<p>Cramming wins (sources/s.md &para;2).</p>")
+        self.checker("mixed")
+        errs = [f["message"] for f in json.loads(self.verify("--json").stdout) if f["check"] == "unsupported-claim"]
+        self.assertEqual(len(errs), 1)
+        self.assertIn("delete the claim, or replace it with a direct quotation from the source", errs[0])
+        self.assertIn("Do not weaken the wording", errs[0])
+
+    GUIDE = ('data-mode="guide" data-source="s"')
+    RF = ('<section class="read-first"><a href="https://example.com/s">S</a><p class="time">5 minutes</p>'
+          '<ol class="look-for"><li>One?</li><li>Two?</li></ol>{extra}</section>')
+    PRACTICE = '<section class="practice">' + LintWorkspace.quiz() + "</section>"
+
+    def test_a_guide_with_nothing_authored_makes_no_model_call(self):
+        self.page(self.RF.format(extra="<p>Start at sources/s.md &para;1.</p>"),
+                  '<blockquote cite="sources/s.md &para;2">Retrieval practice strengthens memory more than '
+                  'rereading.</blockquote><blockquote>Quoted <p>sources/s.md &para;1</p></blockquote>',
+                  self.PRACTICE, mode=self.GUIDE)
+        self.checker("supported")
+        r = self.verify()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.calls(), 0)
+        self.assertFalse(Path(str(self.saved) + ".calls").exists())
+        self.assertIn("nothing to verify", r.stdout)
+        self.assertIn("no model call", r.stdout)
+        v = [json.loads(ln) for ln in (self.ws / "state" / "journal.jsonl").read_text().splitlines()]
+        v = [e["text"] for e in v if e["event"] == "verify"]
+        self.assertEqual(v, ["lessons/clean.html: 0 checked, 0 supported, 0 unsupported, 0 incomplete"])
+
+    def test_the_nothing_to_verify_note_keeps_json_output_valid(self):
+        self.page(self.RF.format(extra=""), '<section class="example"><p>Your case.</p></section>',
+                  self.PRACTICE, mode=self.GUIDE)
+        self.checker("supported")
+        r = self.verify("--json")
+        self.assertEqual(json.loads(r.stdout), [])
+        self.assertIn("nothing to verify", r.stderr)
+
+    def test_a_guide_sends_only_what_the_agent_authored(self):
+        self.page(self.RF.format(extra="<p>See sources/s.md &para;1.</p>"),
+                  '<blockquote cite="sources/s.md &para;2">Retrieval practice strengthens memory more than '
+                  'rereading.</blockquote>',
+                  '<section class="example"><p>Your case: spacing a Friday review (sources/s.md &para;1).</p></section>',
+                  self.PRACTICE, mode=self.GUIDE)
+        self.checker("supported")
+        self.assertEqual(self.verify().returncode, 0)
+        self.assertEqual(self.calls(), 1)
+        self.assertEqual(self.claims(), ["Your case: spacing a Friday review."])
+
+    def test_an_authored_lesson_still_sends_references_inside_a_blockquote(self):
+        self.page(self.RF.format(extra=""), '<blockquote cite="sources/s.md &para;2">Q <p>sources/s.md &para;2</p>'
+                                            "</blockquote>")
+        self.checker("supported")
+        self.verify()
+        self.assertEqual(self.calls(), 1)
+
+
 class StatsWorkspace(Workspace):
     """Evidence histories are written straight into state/items.json: the CLI only reads them."""
 
@@ -2310,6 +2371,580 @@ class LeechNextTests(StatsWorkspace):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["why"], "decayed: a delayed retrieval failed; leech: 3 lapses; "
                                          "split the item or reteach it")
+
+
+# ------------------------------------------------------- tiers, modes, quotations
+
+class TierTests(Workspace):
+    HTML = IngestTests.HTML
+
+    def ingest(self, *extra, ok=True):
+        src = self.ws / "page.html"
+        src.write_text(self.HTML)
+        return self.run_cli("ingest", str(src), *extra, ok=ok)
+
+    def text(self, slug="spacing-effect"):
+        return (self.ws / "sources" / f"{slug}.md").read_text()
+
+    def events(self):
+        return [json.loads(ln) for ln in (self.ws / "state" / "journal.jsonl").read_text().splitlines()]
+
+    def test_ingest_defaults_to_unvetted_and_unreviewed(self):
+        self.ingest()
+        self.assertIn("tier: unvetted\n", self.text())
+        self.assertIn("trust: unreviewed\n", self.text())
+        self.assertIn("learnloop source tier spacing-effect", self.ingest("--force").stdout)
+
+    def test_ingest_can_set_a_tier_with_a_reason(self):
+        self.ingest("--tier", "official", "--reason", "the project's own docs")
+        text = self.text()
+        self.assertIn("trust: reviewed\n", text)
+        self.assertIn("tier: official\n", text)
+        self.assertIn('tier_reason: "the project\'s own docs"\n', text)
+        self.assertEqual([e["event"] for e in self.events()], ["source"])
+
+    def test_ingest_follows_the_same_reason_rule(self):
+        for tier in ("official", "canonical", "practitioner"):
+            r = self.ingest("--tier", tier, ok=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("--reason is required", r.stderr)
+        self.assertFalse((self.ws / "sources" / "spacing-effect.md").exists())
+        self.ingest("--tier", "unvetted")
+        self.assertIn("tier: unvetted", self.text())
+        self.assertIn("--reason goes with --tier", self.ingest("--force", "--reason", "x", ok=False).stderr)
+
+    def test_source_tier_sets_tier_trust_and_reason_and_journals(self):
+        self.ingest()
+        r = self.run_cli("source", "tier", "spacing-effect", "canonical", "--reason", "  the standard   text ")
+        self.assertIn("tier canonical", r.stdout)
+        text = self.text()
+        self.assertEqual(text.count("tier: "), 1)
+        self.assertIn("tier: canonical\n", text)
+        self.assertIn("trust: reviewed\n", text)
+        self.assertNotIn("trust: unreviewed", text)
+        self.assertIn('tier_reason: "the standard text"\n', text)
+        ev = [e for e in self.events() if e["event"] == "source"]
+        self.assertEqual((ev[0]["item"], ev[0]["text"]), ("spacing-effect", "tier canonical: the standard text"))
+        self.run_cli("source", "tier", "spacing-effect", "unvetted")
+        text = self.text()
+        self.assertIn("tier: unvetted\n", text)
+        self.assertIn("trust: unreviewed\n", text)
+        self.assertNotIn("tier_reason", text)
+
+    def test_source_tier_leaves_the_body_byte_for_byte(self):
+        self.ingest()
+        path = self.ws / "sources" / "spacing-effect.md"
+        raw = path.read_bytes()
+        body = raw[raw.index(b"\n---\n", 4) + len(b"\n---"):]
+        self.run_cli("source", "tier", "spacing-effect", "practitioner", "--reason", "written by an expert")
+        after = path.read_bytes()
+        self.assertEqual(after[after.index(b"\n---\n", 4) + len(b"\n---"):], body)
+        self.assertNotEqual(after, raw)
+        # an awkward body: CRLF, odd bytes, a "---" line inside the text, no trailing newline
+        odd = (b'---\ntitle: "Odd"\norigin: "x"\ntrust: unreviewed\n---\n\r\n[\xc2\xb61] caf\xc3\xa9 \xff\r\n---\n'
+               b"[\xc2\xb62] end ")
+        (self.ws / "sources" / "odd.md").write_bytes(odd)
+        self.run_cli("source", "tier", "odd", "official", "--reason", "docs")
+        new = (self.ws / "sources" / "odd.md").read_bytes()
+        self.assertTrue(new.endswith(odd[odd.index(b"\n---\n", 4) + len(b"\n---"):]))
+        self.assertIn(b"tier: official", new)
+
+    def test_unknown_slug_tier_and_a_missing_reason_fail_cleanly(self):
+        self.ingest()
+        r = self.run_cli("source", "tier", "nope", "official", "--reason", "x", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("unknown source 'nope' (known: spacing-effect)", r.stderr)
+        r = self.run_cli("source", "tier", "spacing-effect", "gold", "--reason", "x", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("unknown tier 'gold'", r.stderr)
+        for tier in ("official", "canonical", "practitioner"):
+            r = self.run_cli("source", "tier", "spacing-effect", tier, ok=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("--reason is required", r.stderr)
+        r = self.run_cli("source", "tier", "../state/items", "official", "--reason", "x", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("tier: unvetted", self.text())
+
+    def test_list_shows_slug_title_tier_words_and_origin(self):
+        self.ingest("--tier", "official", "--reason", "docs")
+        (self.ws / "legacy-a.txt").write_text("One old paragraph here.")
+        self.run_cli("ingest", str(self.ws / "legacy-a.txt"), "--title", "Other")
+        rows = json.loads(self.run_cli("source", "list", "--json").stdout)
+        self.assertEqual([r["slug"] for r in rows], ["other", "spacing-effect"])
+        by = {r["slug"]: r for r in rows}
+        self.assertEqual(by["spacing-effect"]["tier"], "official")
+        self.assertEqual(by["spacing-effect"]["title"], "Spacing Effect")
+        self.assertEqual(by["spacing-effect"]["words"], 12)
+        self.assertTrue(by["spacing-effect"]["origin"].endswith("page.html"))
+        self.assertEqual(by["other"]["tier"], "unvetted")
+        out = self.run_cli("source", "list").stdout
+        self.assertIn("spacing-effect", out)
+        self.assertIn("official", out)
+        self.assertNotIn("INDEX", out)
+
+    def test_list_with_no_sources(self):
+        self.assertIn("no sources yet", self.run_cli("source", "list").stdout)
+        self.assertEqual(json.loads(self.run_cli("source", "list", "--json").stdout), [])
+
+    def test_files_from_before_tiers_existed(self):
+        head = '---\ntitle: "{t}"\norigin: "https://e.com"\nretrieved: 2026-01-01\n{trust}---\n\n[¶1] Text here.\n'
+        for slug, trust in (("old-reviewed", "trust: reviewed\n"), ("old-unreviewed", "trust: unreviewed\n"),
+                            ("old-bare", "")):
+            (self.ws / "sources" / f"{slug}.md").write_text(head.format(t=slug, trust=trust))
+        tiers = {r["slug"]: r["tier"] for r in json.loads(self.run_cli("source", "list", "--json").stdout)}
+        self.assertEqual(tiers, {"old-reviewed": "practitioner", "old-unreviewed": "unvetted",
+                                 "old-bare": "unvetted"})
+        self.run_cli("source", "tier", "old-bare", "canonical", "--reason", "the textbook")
+        text = (self.ws / "sources" / "old-bare.md").read_text()
+        self.assertIn("tier: canonical", text)
+        self.assertIn("trust: reviewed", text)
+        self.assertTrue(text.endswith("\n\n[¶1] Text here.\n"))
+
+
+class ModeLintWorkspace(LintWorkspace):
+    PARAS = ["Spaced practice beats massed practice for long-term retention.",
+             "Retrieval practice strengthens memory more than rereading.",
+             'It is "spaced" practice that wins - not cramming, he said.',
+             "Long " + "words " * 45 + "end."]
+    RF = ('<section class="read-first"><a href="https://example.com/book">Book, chapter 3</a>'
+          '<p class="time">8 minutes</p><ol class="look-for"><li>What changes?</li><li>Why?</li></ol></section>')
+    EX = '<section class="example"><p>Your case: reviewing Friday flashcards.</p></section>'
+    GUIDE = 'data-mode="guide" data-source="book"'
+
+    def setUp(self):
+        super().setUp()
+        self.add("closures")
+        self.src("book", "canonical")
+
+    def src(self, slug, tier=None, trust=None, paras=None):
+        trust = trust or ("unreviewed" if tier in (None, "unvetted") else "reviewed")
+        tier_line = f"tier: {tier}\n" if tier else ""
+        body = "\n\n".join(f"[¶{n}] {t}" for n, t in enumerate(paras or self.PARAS, 1))
+        (self.ws / "sources" / f"{slug}.md").write_text(
+            f'---\ntitle: "{slug}"\norigin: "https://e.com/{slug}"\nretrieved: 2026-01-01\ntrust: {trust}\n'
+            f"{tier_line}---\n\n<!-- data -->\n\n{body}\n")
+
+    def practice(self, inner=None):
+        return '<section class="practice">' + (self.quiz() if inner is None else inner) + "</section>"
+
+    def guide(self, *extra, rf=None, ex=None, practice=None, mode=None, name="clean.html"):
+        parts = [self.RF if rf is None else rf, self.EX if ex is None else ex,
+                 self.practice() if practice is None else practice, *extra]
+        return self.page(*parts, mode=mode or self.GUIDE, name=name)
+
+    def checks(self, *args):
+        return sorted(c for _, c in self.found(*args))
+
+    def severity(self, check, *args):
+        return sorted(s for s, c in self.found(*args) if c == check)
+
+
+class ModeDeclaredTests(ModeLintWorkspace):
+    def test_a_complete_clean_guide_lesson_has_no_findings(self):
+        self.guide('<blockquote cite="sources/book.md &para;1">Spaced practice beats massed practice for '
+                   "long-term retention.</blockquote>")
+        r = self.lint()
+        self.assertEqual(self.lint("--json").stdout.strip(), "[]", r.stdout)
+        self.assertEqual(r.returncode, 0)
+
+    def test_a_clean_authored_lesson_has_no_findings(self):
+        self.clean(self.quiz())
+        self.assertEqual(self.lint("--json").stdout.strip(), "[]")
+
+    def test_an_old_style_lesson_without_data_mode_is_a_warning_and_is_checked_as_authored(self):
+        self.page(self.CITE, mode=None)
+        r = self.lint()
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.found(), {("warning", "mode")})
+        self.assertIn("checked as authored", self.messages("mode")[0])
+        self.page(self.CITE, mode='data-mode="authored" data-gap="g"')
+        self.assertEqual(self.found(), set())
+        # checked as authored: the paraphrase check applies, the missing gap is not an error
+        self.src("canon", "canonical")
+        self.page("<p>a (sources/canon.md &para;1)</p><p>b (sources/canon.md &para;2)</p>"
+                  "<p>c (sources/canon.md &para;3)</p>", self.CITE, mode=None)
+        self.assertIn(("error", "paraphrase"), self.found())
+        self.assertNotIn("authored-gap", self.checks())
+
+    def test_an_unknown_data_mode_warns_and_is_checked_as_authored(self):
+        self.page(self.CITE, mode='data-mode="essay"')
+        self.assertEqual(self.found(), {("warning", "mode")})
+        self.assertIn('"essay"', self.messages("mode")[0])
+
+    def test_the_mode_may_sit_on_any_element_and_the_first_one_wins(self):
+        guide = '<article data-mode="guide" data-source="book">' + self.RF + self.EX + self.practice() + "</article>"
+        self.page(guide, '<div data-mode="authored" data-gap="g"></div>', mode=None)
+        self.assertEqual(self.found(), set())  # a clean guide: the later authored declaration is ignored
+        self.page('<div data-mode="authored" data-gap="g">' + self.CITE + "</div>",
+                  '<article data-mode="guide" data-source="book"></article>', mode=None)
+        self.assertEqual(self.found(), set())  # a clean authored lesson: the later guide declaration is ignored
+
+
+class GuideCheckTests(ModeLintWorkspace):
+    def test_source_must_be_named_exist_and_qualify(self):
+        self.guide(mode='data-mode="guide"')
+        self.assertIn("needs data-source", self.messages("guide-source")[0])
+        self.guide(mode='data-mode="guide" data-source="ghost"')
+        self.assertIn("sources/ghost.md, which does not exist", self.messages("guide-source")[0])
+        self.src("raw")
+        self.src("blog", "unvetted")
+        for slug in ("raw", "blog"):
+            self.guide(mode=f'data-mode="guide" data-source="{slug}"')
+            msg = self.messages("guide-source")[0]
+            self.assertIn(f"sources/{slug}.md has tier unvetted", msg)
+            self.assertIn("learnloop source tier", msg)
+            self.assertIn("this lesson cannot be a guide", msg)
+            self.assertEqual(self.lint().returncode, 1)
+        self.guide(mode='data-mode="guide" data-source="book"')
+        self.assertEqual(self.messages("guide-source"), [])
+
+    def test_every_qualifying_tier_passes_and_a_legacy_reviewed_source_counts_as_practitioner(self):
+        for tier in ("official", "canonical", "practitioner"):
+            self.src("x", tier)
+            self.guide(mode='data-mode="guide" data-source="x"')
+            self.assertEqual(self.messages("guide-source"), [], tier)
+        (self.ws / "sources" / "legacy.md").write_text(
+            '---\ntitle: "L"\norigin: "https://e.com"\ntrust: reviewed\n---\n\n[¶1] Text.\n')
+        self.guide(mode='data-mode="guide" data-source="legacy"')
+        self.assertEqual(self.messages("guide-source"), [])
+
+    def test_several_sources_are_all_checked(self):
+        self.src("blog", "unvetted")
+        self.guide(mode='data-mode="guide" data-source="book  blog"')
+        msgs = self.messages("guide-source")
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("blog", msgs[0])
+        self.src("blog", "practitioner")
+        self.assertEqual(self.messages("guide-source"), [])
+
+    def test_read_first_block(self):
+        self.guide(rf="<p>Read the book.</p>")
+        self.assertIn("no section.read-first", self.messages("guide-read-first")[0])
+        self.assertEqual(self.lint().returncode, 1)
+        self.guide(rf='<section class="read-first"><p class="time">5 min</p><ol class="look-for">'
+                      "<li>a</li><li>b</li></ol></section>",
+                   ex='<section class="example"><a href="https://example.com/x">elsewhere</a></section>')
+        self.assertEqual([m for m in self.messages("guide-read-first")],
+                         ["section.read-first has no external http(s) link to the source"])
+        self.guide(rf='<section class="read-first"><a href="https://e.com/x">x</a><a href="../r.html">y</a>'
+                      '<p class="time">5</p><ol class="look-for"><li>only one</li></ol></section>')
+        self.assertIn("at least 2 items", self.messages("guide-read-first")[0])
+        self.guide(rf='<section class="read-first"><a href="https://e.com/x">x</a><p class="time">5</p>'
+                      "<ol><li>a</li><li>b</li></ol></section>")
+        self.assertIn("no .look-for list", self.messages("guide-read-first")[0])
+
+    def test_a_missing_time_is_only_a_warning(self):
+        self.guide(rf='<section class="read-first"><a href="https://e.com/x">x</a><ul class="look-for">'
+                      "<li>a</li><li>b</li></ul></section>")
+        self.assertEqual(self.found(), {("warning", "guide-read-first")})
+        self.assertIn(".time", self.messages("guide-read-first")[0])
+        self.assertEqual(self.lint().returncode, 0)
+
+    def test_practice_needs_a_quiz_or_a_task(self):
+        self.guide(practice="<p>Think about it.</p>")
+        self.assertIn("no section.practice", self.messages("guide-practice")[0])
+        self.guide(practice=self.practice("<p>Think about it.</p>"))
+        self.assertIn("no fieldset.quiz and no element with class task", self.messages("guide-practice")[0])
+        self.guide(practice=self.practice('<div class="task"><p>Rebase it and say what moved.</p></div>'))
+        self.assertEqual(self.messages("guide-practice"), [])
+        self.guide(practice=self.practice(self.quiz()))
+        self.assertEqual(self.messages("guide-practice"), [])
+        self.guide(practice="<p>x</p>" + self.quiz())  # a quiz outside section.practice does not count
+        self.assertIn(("error", "guide-practice"), self.found())
+
+    def test_prose_budget_counts_only_free_prose(self):
+        words = lambda n: "word " * n  # noqa: E731
+        self.guide(f"<p>{words(150)}</p>")
+        self.assertEqual(self.messages("guide-prose"), [])
+        self.guide(f"<p>{words(151)}</p>")
+        msg = self.messages("guide-prose")[0]
+        self.assertIn("151 words", msg)
+        self.assertIn("the source explains; cut this or move the learner to the source", msg)
+        self.assertEqual(self.lint().returncode, 1)
+        # none of these regions, headings or code counts
+        big = words(500)
+        self.guide(f"<p>{words(148)} and inline</p><h1>{big}</h1><h3>{big}</h3><nav>{big}</nav><footer>{big}</footer>"
+                   f'<p><code>{big}</code></p><pre>{big}</pre><svg><text>{big}</text></svg>'
+                   f"<blockquote>{big}</blockquote>",
+                   rf=self.RF.replace("</section>", f"<p>{big}</p></section>"),
+                   ex=f'<section class="example"><p>{big}</p></section>',
+                   practice=self.practice(f"<p>{big}</p>"))
+        self.assertEqual(self.messages("guide-prose"), [])
+        self.guide(f"<p>{words(150)}</p><p>and one more word</p>")  # the same page plus real prose
+        self.assertIn("guide-prose", self.checks())
+
+    def test_total_length_warns_over_600_and_replaces_the_authored_limit(self):
+        ex = lambda n: f'<section class="example"><p>{"word " * n}</p></section>'  # noqa: E731
+        self.guide(ex=ex(1000))
+        msg = self.messages("length")[0]
+        base = int(re.match(r"(\d+) words", msg).group(1)) - 1000
+        self.assertIn("over 600", msg)
+        self.guide(ex=ex(600 - base))
+        self.assertEqual(self.messages("length"), [])
+        self.guide(ex=ex(601 - base))
+        self.assertEqual(self.severity("length"), ["warning"])
+        self.guide(ex=ex(300) + f"<pre>{'w ' * 3000}</pre>")  # code does not count
+        self.assertEqual(self.messages("length"), [])
+        self.page(f"<p>{'word ' * 700}</p>", self.CITE)  # authored: the 1200 limit still applies
+        self.assertEqual(self.messages("length"), [])
+        self.page(f"<p>{'word ' * 1250}</p>", self.CITE)
+        self.assertIn("over 1200", self.messages("length")[0])
+
+    def test_an_example_is_a_warning_when_missing(self):
+        self.guide(ex="<p>no example block</p>")
+        self.assertEqual(self.found(), {("warning", "guide-example")})
+        self.assertEqual(self.lint().returncode, 0)
+        self.guide()
+        self.assertEqual(self.messages("guide-example"), [])
+
+    def test_guide_lessons_still_need_an_external_link(self):
+        self.guide(rf='<section class="read-first"><p class="time">5</p><ol class="look-for">'
+                      "<li>a</li><li>b</li></ol></section>")
+        self.assertIn(("error", "citations"), self.found())
+
+
+class AuthoredCheckTests(ModeLintWorkspace):
+    def test_gap_must_be_stated(self):
+        self.page(self.CITE, mode='data-mode="authored"')
+        self.assertIn("needs data-gap", self.messages("authored-gap")[0])
+        self.assertEqual(self.lint().returncode, 1)
+        self.page(self.CITE, mode='data-mode="authored" data-gap="   "')
+        self.assertIn(("error", "authored-gap"), self.found())
+        self.page(self.CITE, mode='data-mode="authored" data-gap="no official docs cover our internal tool"')
+        self.assertEqual(self.found(), set())
+
+    def cites(self, slug, n, start=1):
+        return "".join(f"<p>Claim {i} (sources/{slug}.md &para;{i}).</p>" for i in range(start, start + n))
+
+    def test_three_references_to_a_canonical_or_official_source_is_a_paraphrase(self):
+        for tier in ("canonical", "official"):
+            self.src("c", tier)
+            self.page(self.CITE, self.cites("c", 3))
+            msg = self.messages("paraphrase")[0]
+            self.assertIn("this lesson restates a source the learner should read directly", msg)
+            self.assertIn("make it a guide lesson", msg)
+            self.assertEqual(self.lint().returncode, 1, tier)
+            self.page(self.CITE, self.cites("c", 2))
+            self.assertEqual(self.messages("paraphrase"), [], tier)
+
+    def test_the_same_references_to_a_practitioner_source_are_fine(self):
+        self.src("c", "practitioner")
+        self.page(self.CITE, self.cites("c", 4))
+        self.assertEqual(self.messages("paraphrase"), [])
+        self.src("c", "unvetted")
+        self.page(self.CITE, self.cites("c", 4))
+        self.assertEqual(self.messages("paraphrase"), [])
+
+    def test_references_to_two_qualifying_sources_are_counted_together(self):
+        self.src("c", "canonical")
+        self.src("o", "official")
+        self.page(self.CITE, self.cites("c", 2), self.cites("o", 1))
+        self.assertIn(("error", "paraphrase"), self.found())
+
+    def test_a_guide_lesson_is_not_subject_to_the_paraphrase_check(self):
+        self.src("c", "canonical")
+        self.page(ModeLintWorkspace.RF, ModeLintWorkspace.EX,
+                  '<section class="practice">' + self.quiz() + "</section>", self.cites("c", 3),
+                  mode='data-mode="guide" data-source="c"')
+        self.assertNotIn("paraphrase", self.checks())
+
+
+class QuotationTests(ModeLintWorkspace):
+    def lesson(self, *quotes, mode=None):
+        return self.page(self.CITE, *quotes, mode=mode or self.AUTHORED)
+
+    def bq(self, text, para=3, slug="book"):
+        return f'<blockquote cite="sources/{slug}.md &para;{para}">{text}</blockquote>'
+
+    def test_verbatim_quotation_passes_with_curly_quotes_and_dashes_in_the_lesson(self):
+        self.lesson(self.bq("It is “spaced” practice that wins – not cramming, he said."))
+        self.assertEqual(self.found(), set())
+        self.lesson(self.bq("It is \u201cspaced\u201d practice"))
+        self.assertEqual(self.found(), set(), "a part of the paragraph is enough")
+
+    def test_straight_quotes_in_the_lesson_and_curly_ones_in_the_source_also_match(self):
+        self.src("curly", "canonical", paras=["He wrote “spaced” practice — it works."])
+        self.lesson(self.bq('He wrote "spaced" practice - it works.', 1, "curly"))
+        self.assertEqual(self.found(), set())
+
+    def test_whitespace_is_collapsed_on_both_sides(self):
+        self.lesson(self.bq("Retrieval   practice\n   strengthens memory\n more than rereading.", 2))
+        self.assertEqual(self.found(), set())
+
+    def test_a_changed_word_is_an_error(self):
+        self.lesson(self.bq("It is “spaced” practice that wins – not cramming, she said."))
+        msg = self.messages("quotation")[0]
+        self.assertIn("is not verbatim from sources/book.md ¶3", msg)
+        self.assertEqual(self.lint().returncode, 1)
+        self.assertEqual([s for s, c in self.found() if c == "quotation"], ["error"])
+        self.lesson(self.bq("Retrieval practice strengthens memory more than rereading.", 1))  # wrong paragraph
+        self.assertIn(("error", "quotation"), self.found())
+        self.lesson(self.bq("It is spaced practice that wins"))  # the quote marks matter too
+        self.assertIn(("error", "quotation"), self.found())
+
+    def test_an_unattributed_quotation_is_a_warning(self):
+        self.lesson("<blockquote>Words from somewhere.</blockquote>")
+        self.assertEqual(self.found(), {("warning", "quotation")})
+        self.assertIn("unattributed", self.messages("quotation")[0])
+        self.lesson('<blockquote cite="https://example.com/x">Words.</blockquote>')
+        self.assertEqual(self.found(), {("warning", "quotation")})
+        self.assertEqual(self.lint().returncode, 0)
+
+    def test_a_cite_to_a_missing_paragraph_or_source_is_reported_once_as_a_source_reference(self):
+        self.lesson(self.bq("Anything.", 9), self.bq("Anything.", 1, "ghost"))
+        self.assertEqual(len(self.messages("source-ref")), 2)
+        self.assertEqual(self.messages("quotation"), [])
+
+    def test_quotations_work_in_guide_lessons_too(self):
+        self.guide(self.bq("It is “spaced” practice that wins – not cramming, he said."))
+        self.assertEqual(self.found(), set())
+        self.guide(self.bq("It is a changed practice."))
+        self.assertIn(("error", "quotation"), self.found())
+
+    def test_a_long_quotation_warns(self):
+        long_words = ("Long " + "words " * 45 + "end.")
+        self.lesson(self.bq(long_words, 4))
+        self.assertEqual(self.found(), {("warning", "quotation-limits")})
+        self.assertIn("47 words", self.messages("quotation-limits")[0])
+        self.assertIn("send the learner to the source for the rest", self.messages("quotation-limits")[0])
+        forty = "Long " + "words " * 39  # 40 words: at the limit
+        self.src("forty", "canonical", paras=[forty.strip()])
+        self.lesson(self.bq(forty, 1, "forty"))
+        self.assertEqual(self.found(), set())
+
+    def test_more_than_three_quotations_warn(self):
+        q = self.bq("Spaced practice beats massed practice for long-term retention.", 1)
+        self.lesson(q, q, q)
+        self.assertEqual(self.found(), set())
+        self.lesson(q, q, q, q)
+        self.assertEqual(self.found(), {("warning", "quotation-limits")})
+        self.assertIn("4 quotations", self.messages("quotation-limits")[0])
+        self.assertEqual(self.lint().returncode, 0)
+
+
+class FillerTests(ModeLintWorkspace):
+    PHRASES = [
+        "cannot prove", "can't prove", "does not prove", "doesn't prove", "cannot be proven",
+        "there is no evidence that", "it is not possible to verify", "cannot confirm", "cannot guarantee",
+        "may or may not",
+        "it is worth noting", "it's worth noting", "it is important to note", "it's important to note",
+        "it should be noted", "keep in mind that", "as mentioned above", "as we saw", "as discussed",
+        "in this lesson we will", "in this lesson, we will", "this lesson will", "this lesson covers",
+        "let's dive in", "let's explore", "we will now", "in conclusion", "to summarize", "to sum up",
+        "in summary",
+        "simply put", "needless to say", "it goes without saying", "at the end of the day",
+        "plays a crucial role", "a wide range of"]
+
+    def lesson(self, *parts, mode=None):
+        return self.page(self.CITE, *parts, mode=mode or self.AUTHORED)
+
+    def test_every_listed_phrase_is_found_once(self):
+        self.lesson(*(f"<p>x {p} y</p>" for p in self.PHRASES))
+        msgs = self.messages("filler")
+        self.assertEqual(len(msgs), len(self.PHRASES))
+        for p in self.PHRASES:
+            self.assertEqual(sum(f'"{p}" (' in m for m in msgs), 1, p)
+        self.assertIn(("error", "filler"), self.found())
+        self.assertEqual(self.lint().returncode, 1)
+
+    def test_message_and_excerpt(self):
+        self.lesson("<p>Before it. It is worth noting that the head moves. After it.</p>")
+        msg = self.messages("filler")[0]
+        self.assertIn("this phrase carries no information for the learner; delete it or say the specific thing", msg)
+        self.assertIn("It is worth noting that the head moves", msg)
+
+    def test_case_insensitive_curly_apostrophes_and_whitespace(self):
+        self.lesson("<p>It’s Worth   Noting\nthat.</p><p>CANNOT PROVE it. We can’t prove it.</p>")
+        found = " ".join(self.messages("filler"))
+        for p in ("it's worth noting", "cannot prove", "can't prove"):
+            self.assertIn(f'"{p}"', found)
+
+    def test_each_distinct_phrase_is_reported_once_per_lesson(self):
+        self.lesson("<p>Simply put, a. Simply put, b.</p><p>simply put c; to sum up, to sum up.</p>")
+        self.assertEqual(len(self.messages("filler")), 2)
+
+    def test_not_inside_blockquote_or_code(self):
+        self.lesson("<blockquote cite=\"sources/book.md &para;1\">Spaced practice beats massed practice for "
+                    "long-term retention. It is worth noting that.</blockquote>"
+                    "<p>Use <code>simply put</code> as a name.</p><pre>in conclusion</pre>")
+        self.assertEqual(self.messages("filler"), [])
+        self.lesson("<p>In conclusion, <code>x</code>.</p>")
+        self.assertEqual(len(self.messages("filler")), 1)
+
+    def test_not_inside_longer_words_and_found_in_headings_and_lists(self):
+        self.lesson("<p>a wide range offered; to summarized it; in summarys; xin conclusion; this lessons covers;"
+                    " it is worth notingly; wedge range of; as we sawed</p>")
+        self.assertEqual(self.messages("filler"), [])
+        self.lesson("<h2>In conclusion</h2><ul><li>as discussed</li></ul>")
+        self.assertEqual(len(self.messages("filler")), 2)
+
+    def test_applies_to_guide_lessons_and_every_region(self):
+        self.guide(ex='<section class="example"><p>We will now see it.</p></section>')
+        self.assertEqual(len(self.messages("filler")), 1)
+        self.guide()
+        self.assertEqual(self.messages("filler"), [])
+
+
+class LessonModeStatsTests(ModeLintWorkspace):
+    def setUp(self):
+        super().setUp()
+        self.page(self.RF, self.EX, self.practice(), mode=self.GUIDE, name="g.html", register=None)
+        self.page(self.CITE, name="a.html", register=None)
+        self.page(self.CITE, name="o.html", register=None, mode=None)
+
+    def mode(self, item):
+        return json.loads((self.ws / "state" / "items.json").read_text())["items"][item].get("lesson_mode")
+
+    def test_add_stores_the_mode_declared_in_the_lesson_file(self):
+        for item, lesson in (("g", "g.html"), ("a", "a.html"), ("o", "o.html")):
+            self.run_cli("add", item, "--title", item, "--lesson", f"lessons/{lesson}")
+        self.run_cli("add", "n", "--title", "n")
+        self.assertEqual([self.mode(i) for i in ("g", "a", "o", "n")], ["guide", "authored", "unknown", "unknown"])
+
+    def test_converting_a_planned_item_stores_the_mode(self):
+        self.run_cli("plan", "p", "--title", "P")
+        self.run_cli("add", "p", "--lesson", "lessons/g.html")
+        self.assertEqual(self.mode("p"), "guide")
+
+    def test_the_mode_is_read_when_the_item_is_registered_not_later(self):
+        self.run_cli("add", "g", "--title", "g", "--lesson", "lessons/g.html")
+        (self.ws / "lessons" / "g.html").write_text(
+            (self.ws / "lessons" / "g.html").read_text().replace('data-mode="guide"', 'data-mode="authored"'))
+        self.assertEqual(self.mode("g"), "guide")
+
+    def test_stats_break_the_independent_first_attempt_rate_down_by_mode(self):
+        for item, lesson in (("g1", "g.html"), ("g2", "g.html"), ("a1", "a.html"), ("o1", "o.html")):
+            self.run_cli("add", item, "--title", item, "--lesson", f"lessons/{lesson}")
+        path = self.ws / "state" / "items.json"
+        state = json.loads(path.read_text())
+        state["items"]["legacy"] = dict(state["items"]["o1"], title="legacy")
+        del state["items"]["legacy"]["lesson_mode"]
+        path.write_text(json.dumps(state))
+        grades = {"g1": "good", "g2": "again", "a1": "again", "o1": "good", "legacy": "easy"}
+        for item, grade in grades.items():
+            self.run_cli("record", item, "--kind", "independent", "--grade", grade, day="2026-01-02")
+        s = json.loads(self.run_cli("stats", "--json", day="2026-01-03").stdout)
+        by = {m: (r["numerator"], r["denominator"]) for m, r in s["independent_first_attempt_by_mode"].items()}
+        self.assertEqual(by, {"guide": (1, 2), "authored": (0, 1), "unknown": (2, 2)})
+        self.assertEqual((s["independent_first_attempt"]["numerator"], s["independent_first_attempt"]["denominator"]),
+                         (3, 5))
+        out = self.run_cli("stats", day="2026-01-03").stdout
+        self.assertIn("by lesson mode: guide", out)
+        self.assertRegex(out, r"by lesson mode: guide\s+1/2 \(50%\)")
+        self.assertRegex(out, r"by lesson mode: authored\s+0/1 \(0%\)")
+        self.assertRegex(out, r"by lesson mode: unknown\s+2/2 \(100%\)")
+
+    def test_a_mode_with_no_attempts_prints_n_a(self):
+        self.run_cli("add", "g1", "--title", "g1", "--lesson", "lessons/g.html")
+        self.run_cli("record", "g1", "--kind", "independent", "--grade", "good", day="2026-01-02")
+        out = self.run_cli("stats", day="2026-01-03").stdout
+        self.assertRegex(out, r"by lesson mode: guide\s+1/1 \(100%\)")
+        for m in ("authored", "unknown"):
+            line = next(ln for ln in out.splitlines() if f"by lesson mode: {m}" in ln)
+            self.assertTrue(line.endswith("n/a"), line)
+        s = json.loads(self.run_cli("stats", "--json", day="2026-01-03").stdout)
+        self.assertEqual(s["independent_first_attempt_by_mode"]["authored"],
+                         {"numerator": 0, "denominator": 0, "rate": None})
 
 
 if __name__ == "__main__":
