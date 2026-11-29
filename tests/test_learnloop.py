@@ -3607,5 +3607,314 @@ class ExampleRuleTests(ModeLintWorkspace):
         self.assertEqual(len(self.errors("example-scenario")), 1)
 
 
+class ReviewWorkspace(GraderWorkspace):
+    def add3(self, item="closures", day="2026-01-01"):
+        self.run_cli("add", item, "--title", item.title(), "--q", "Q one?", "--a", "A one",
+                     "--q", "Q two?", "--a", "A two", "--q", "Q three?", "--a", "A three", day=day)
+
+    def review(self, item, grade, day, *extra):
+        return self.run_cli("record", item, "--kind", "retrieval", "--grade", grade, *extra, day=day)
+
+    def evidence(self, item="closures"):
+        return self.item(item)["evidence"]
+
+    def due(self, day, *extra):
+        return self.run_cli("due", *extra, day=day).stdout
+
+    def decay(self, item="closures"):
+        """Independent pass on day 1, then a failed retrieval 7 or more days later."""
+        self.run_cli("record", item, "--kind", "independent", "--grade", "good", day="2026-01-01")
+        self.review(item, "again", "2026-01-09")
+
+
+class PromptRotationTests(ReviewWorkspace):
+    def test_due_asks_one_prompt_and_rotates_least_recent_first(self):
+        self.add3()
+        asked = []
+        day = "2026-01-02"
+        for _ in range(4):
+            out = self.due(day)
+            asked.append(re.search(r"ask prompt (\d) of 3", out).group(1))
+            self.assertEqual(out.count("Q: "), 1)
+            self.review("closures", "hard", day)
+            day = self.status(day)["closures"]["due"]
+        self.assertEqual(asked, ["1", "2", "3", "1"])
+        self.assertEqual([e["prompt_index"] for e in self.evidence()], [1, 2, 3, 1])
+
+    def test_all_prints_every_prompt_and_json_gains_ask_index(self):
+        self.add3()
+        self.review("closures", "good", "2026-01-02", "--prompt", "1")
+        out = self.due("2026-01-05", "--all")
+        self.assertIn("ask prompt 2 of 3", out)
+        for q in ("Q one?", "Q two?", "Q three?"):
+            self.assertIn(q, out)
+        out = self.due("2026-01-05")
+        self.assertIn("Q two?", out)
+        self.assertNotIn("Q one?", out)
+        row = json.loads(self.due("2026-01-05", "--json"))[0]
+        self.assertEqual((row["ask_index"], len(row["prompts"]), row["id"]), (2, 3, "closures"))
+
+    def test_record_prompt_flag_is_stored_and_validated(self):
+        self.add3()
+        self.review("closures", "good", "2026-01-02", "--prompt", "3")
+        self.assertEqual(self.evidence()[0]["prompt_index"], 3)
+        for bad in ("0", "4"):
+            r = self.run_cli("record", "closures", "--kind", "retrieval", "--grade", "good",
+                             "--prompt", bad, day="2026-01-05", ok=False)
+            self.assertIn("not a prompt", r.stderr)
+        r = self.run_cli("record", "closures", "--kind", "guided", "--grade", "good", "--prompt", "1", ok=False)
+        self.assertIn("only goes with --kind retrieval", r.stderr)
+        self.assertEqual(len(self.evidence()), 1)
+
+    def test_old_evidence_without_prompt_index_still_works(self):
+        self.add3()
+        state = json.loads(self.raw_state())
+        state["items"]["closures"]["evidence"].append(
+            {"date": "2026-01-02", "kind": "retrieval", "grade": "good", "hints": 0, "note": "", "answer": ""})
+        (self.ws / "state" / "items.json").write_text(json.dumps(state))
+        self.assertIn("ask prompt 1 of 3", self.due("2026-01-05"))
+
+
+class VariantTests(ReviewWorkspace):
+    def two_passes(self, hints1="0"):
+        self.add3()
+        self.review("closures", "good", "2026-01-02")
+        self.review("closures", "easy", "2026-01-05", "--hints", hints1)
+
+    def test_two_clean_passes_request_a_variant(self):
+        self.two_passes()
+        out = self.due("2026-01-20")
+        self.assertIn("ask prompt 3 of 3 as a variant", out)
+        self.assertIn("base Q: Q three?", out)
+        self.assertIn("ask a variant: same skill, different surface (new numbers, names, context, or the "
+                      "question inverted). Open it with: learnloop start closures --kind retrieval "
+                      '--variant-of 3 --task "<your variant>"', out)
+        self.assertTrue(json.loads(self.due("2026-01-20", "--json"))[0]["variant"])
+
+    def test_a_hint_or_a_failure_or_one_pass_does_not(self):
+        self.two_passes(hints1="1")
+        self.assertNotIn("variant", self.due("2026-01-14").replace("ask a variant", ""))
+        self.review("closures", "again", "2026-01-14")
+        self.review("closures", "good", "2026-01-15")
+        self.assertNotIn("as a variant", self.due("2026-01-30"))
+
+    def test_variant_attempt_is_recorded_with_prompt_index_and_flag(self):
+        self.two_passes()
+        self.grader("pass")
+        r = self.run_cli("start", "closures", "--kind", "retrieval", "--variant-of", "2",
+                         "--task", "A counter is made twice; what does each capture?", day="2026-01-13")
+        self.assertIn("variant of prompt 2", r.stdout)
+        self.assertEqual(self.item()["attempt"]["variant_of"], 2)
+        self.submit("Each captures its own n.")
+        self.run_cli("grade", "closures", day="2026-01-13")
+        self.run_cli("record", "closures", "--grade", "good", day="2026-01-13")
+        last = self.evidence()[-1]
+        self.assertEqual((last["prompt_index"], last["variant"], last["kind"]), (2, True, "retrieval"))
+        later = self.status("2026-01-13")["closures"]["due"]
+        self.assertNotIn("as a variant", self.due(later))
+        self.assertIn("ask prompt 3 of 3", self.due(later))
+
+    def test_variant_grading_reference_is_the_base_prompt_plus_one_sentence(self):
+        self.two_passes()
+        self.run_cli("start", "closures", "--kind", "retrieval", "--variant-of", "2",
+                     "--task", "Variant task text", day="2026-01-13")
+        self.submit("answer text")
+        packet = self.run_cli("grade", "closures", "--packet").stdout
+        self.assertIn("Question: Q two?\nReference answer: A two", packet)
+        self.assertIn("variant of the question below", packet)
+        self.assertIn("same skill on the new surface", packet)
+        self.assertNotIn("Q one?", packet)
+        self.assertNotIn("A three", packet)
+        self.assertIn("Variant task text", packet)
+
+    def test_variant_of_is_validated(self):
+        self.add3()
+        base = ["start", "closures", "--variant-of", "1", "--task", "t"]
+        self.assertIn("needs --kind retrieval", self.run_cli(*base, "--kind", "guided", ok=False).stderr)
+        for bad in ("0", "4"):
+            r = self.run_cli("start", "closures", "--kind", "retrieval", "--variant-of", bad, "--task", "t", ok=False)
+            self.assertIn("not a prompt", r.stderr)
+        r = self.run_cli("start", "closures", "--kind", "retrieval", "--variant-of", "1", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("attempt", self.item())
+        self.run_cli(*base, "--kind", "retrieval")
+        r = self.run_cli("record", "closures", "--kind", "guided", "--grade", "good", ok=False)
+        self.assertIn("variant of prompt 1", r.stderr)
+        r = self.run_cli("record", "closures", "--grade", "good", "--prompt", "2", ok=False)
+        self.assertIn("not prompt 2", r.stderr)
+
+    def test_variant_moves_the_schedule_and_a_failed_one_decays(self):
+        self.add3()
+        self.run_cli("record", "closures", "--kind", "independent", "--grade", "good", day="2026-01-01")
+        self.review("closures", "good", "2026-01-02")
+        self.review("closures", "good", "2026-01-05")
+        before = self.item()["srs"]
+        self.run_cli("start", "closures", "--kind", "retrieval", "--variant-of", "3", "--task", "t", day="2026-01-13")
+        self.run_cli("record", "closures", "--grade", "again", day="2026-01-13")
+        srs = self.item()["srs"]
+        self.assertEqual((srs["lapses"], srs["due"], srs["interval"]), (before["lapses"] + 1, "2026-01-14", 1))
+        self.assertTrue(self.status("2026-01-13")["closures"]["decayed"])
+        self.run_cli("start", "closures", "--kind", "retrieval", "--variant-of", "1", "--task", "t2", day="2026-01-14")
+        self.run_cli("record", "closures", "--grade", "good", day="2026-01-14")
+        self.assertFalse(self.status("2026-01-14")["closures"]["decayed"])
+
+    def test_stats_reports_stored_and_variant_reviews(self):
+        self.two_passes()
+        self.add3("other")
+        self.review("other", "good", "2026-01-02")
+        self.run_cli("start", "closures", "--kind", "retrieval", "--variant-of", "1", "--task", "t", day="2026-01-13")
+        self.run_cli("record", "closures", "--grade", "again", day="2026-01-13")
+        self.run_cli("start", "other", "--kind", "retrieval", "--variant-of", "1", "--task", "t", day="2026-01-13")
+        self.run_cli("record", "other", "--grade", "good", day="2026-01-13")
+        data = json.loads(self.run_cli("stats", "--json", day="2026-01-13").stdout)["prompt_variation"]
+        self.assertEqual((data["stored"]["numerator"], data["stored"]["denominator"]), (3, 3))
+        self.assertEqual((data["variant"]["numerator"], data["variant"]["denominator"]), (1, 2))
+        self.assertEqual(data["variant_failed_after_stored_pass"], ["closures"])
+        out = self.run_cli("stats", day="2026-01-13").stdout
+        self.assertIn("Stored-prompt reviews  3/3 (100%)", out)
+        self.assertIn("Variant reviews        1/2 (50%)", out)
+        self.assertIn("failed after passing stored prompts: closures", out)
+
+
+class LoadControlTests(ReviewWorkspace):
+    def many(self, n=5):
+        for k in range(n):
+            self.add(f"item-{k}", day="2026-01-01")
+
+    def test_default_cap_is_20_and_config_show_prints_it(self):
+        out = self.run_cli("config", "show").stdout
+        self.assertIn("review cap: 20 (default)", out)
+        self.assertIn("no grader configured", out)
+
+    def test_set_validate_and_zero_means_no_cap(self):
+        self.assertIn("review cap set: 3", self.run_cli("config", "review-cap", "3").stdout)
+        self.assertEqual(json.loads((self.ws / "state" / "config.json").read_text()), {"review_cap": 3})
+        self.assertIn("review cap: 3", self.run_cli("config", "show").stdout)
+        for bad in ("-1", "x", "1.5"):
+            self.assertIn("integer of 0 or more", self.run_cli("config", "review-cap", bad, ok=False).stderr)
+        self.run_cli("config", "review-cap", "0")
+        self.assertIn("review cap: none", self.run_cli("config", "show").stdout)
+        self.many(25)
+        self.assertNotIn("deferred", self.due("2026-01-02"))
+
+    def test_review_cap_does_not_touch_the_grader(self):
+        self.run_cli("config", "grader", "--", "pi", "-p")
+        self.run_cli("config", "review-cap", "4")
+        self.run_cli("config", "grader", "--clear")
+        self.assertEqual(json.loads((self.ws / "state" / "config.json").read_text()), {"review_cap": 4})
+
+    def test_cap_defers_and_reports(self):
+        self.many()
+        self.run_cli("config", "review-cap", "2")
+        out = self.due("2026-01-02")
+        self.assertIn("item-0", out)
+        self.assertIn("item-1", out)
+        self.assertNotIn("item-2", out)
+        self.assertIn("3 more due, deferred by the daily cap of 2 (learnloop due --no-cap)", out)
+        out = self.due("2026-01-02", "--no-cap")
+        self.assertIn("item-4", out)
+        self.assertNotIn("deferred", out)
+
+    def test_todays_retrievals_use_up_the_cap(self):
+        self.many()
+        self.run_cli("config", "review-cap", "3")
+        self.review("item-0", "good", "2026-01-02")
+        out = self.due("2026-01-02")
+        self.assertIn("item-1", out)
+        self.assertIn("item-2", out)
+        self.assertNotIn("item-3", out)
+        self.assertIn("2 more due, deferred by the daily cap of 3", out)
+        self.review("item-1", "good", "2026-01-02")
+        self.review("item-2", "good", "2026-01-02")
+        out = self.due("2026-01-02")
+        self.assertNotIn("- item-3", out)
+        self.assertIn("2 more due, deferred by the daily cap of 3", out)
+        self.assertEqual(json.loads(self.due("2026-01-02", "--json"))[0]["id"], "item-3")
+
+    def test_order_is_decayed_then_most_overdue_then_id(self):
+        self.run_cli("add", "zz-decayed", "--title", "Zz-Decayed", "--q", "q?", "--a", "a")
+        self.run_cli("record", "zz-decayed", "--kind", "independent", "--grade", "good", day="2026-01-01")
+        self.review("zz-decayed", "again", "2026-01-09")
+        self.add("b-late", day="2026-01-05")
+        self.add("a-late", day="2026-01-05")
+        self.add("c-early", day="2026-01-01")
+        out = self.due("2026-01-20")
+        order = [out.index(i) for i in ("zz-decayed", "c-early", "a-late", "b-late")]
+        self.assertEqual(order, sorted(order))
+        self.assertRegex(out, r"- zz-decayed: Zz-Decayed \(overdue \d+d\) DECAYED")
+
+    def test_stage_stays_review_when_the_cap_is_used_up(self):
+        (self.ws / "MISSION.md").write_text("# Mission\n\nLearn closures.\n")
+        self.many(2)
+        self.run_cli("config", "review-cap", "1")
+        self.review("item-0", "good", "2026-01-02")
+        self.assertIn("Stage: review", self.run_cli("stage", day="2026-01-02").stdout)
+        self.assertIn("Stage: review", self.run_cli("resume", day="2026-01-02").stdout)
+        out = self.due("2026-01-02")
+        self.assertIn("daily cap of 1 reviews is used up", out)
+        self.assertIn("1 more due, deferred by the daily cap of 1", out)
+
+
+class RepairTests(ReviewWorkspace):
+    def test_nothing_to_repair_exits_zero(self):
+        self.add()
+        self.review("closures", "good", "2026-01-02")
+        r = self.run_cli("repair", "closures")
+        self.assertEqual(r.stdout.strip(), "nothing to repair for 'closures'")
+
+    def test_unknown_item_fails_like_other_commands(self):
+        r = self.run_cli("repair", "ghost", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("unknown item 'ghost'", r.stderr)
+
+    def test_packet_has_the_failed_prompt_answer_misconception_and_source_refs(self):
+        (self.ws / "lessons").mkdir(exist_ok=True)
+        (self.ws / "lessons" / "l.html").write_text(
+            "<p>Read sources/rust.md \u00b64 then sources/rust.md \u00b69, again sources/rust.md \u00b64.</p>")
+        self.run_cli("add", "closures", "--title", "Closures", "--lesson", "lessons/l.html",
+                     "--q", "Q one?", "--a", "A one", "--q", "Q two?", "--a", "A two")
+        self.run_cli("record", "closures", "--kind", "independent", "--grade", "good", day="2026-01-01")
+        self.run_cli("misconception", "add", "closures", "a closure copies the value", "--correct", "it shares it")
+        self.grader("fail")
+        self.run_cli("start", "closures", "--kind", "retrieval", "--task", "Q two?", day="2026-01-09")
+        self.submit("it copies n")
+        self.run_cli("grade", "closures", day="2026-01-09")
+        self.run_cli("record", "closures", "--grade", "again", "--prompt", "2", "--note", "missed sharing", day="2026-01-09")
+        out = self.run_cli("repair", "closures", day="2026-01-09").stdout
+        for text in ("title: Closures", "DECAYED", "2026-01-09 retrieval/again, 0 hint(s), prompt 2",
+                     "missed sharing", "prompt 2 of 2", "Q: Q two?", "reference answer: A two",
+                     "it copies n", "a closure copies the value", "lessons/l.html",
+                     "- sources/rust.md \u00b64", "- sources/rust.md \u00b69", "## Steps",
+                     "1. Name what failed", "2. Send the learner to the cited source paragraph",
+                     "learnloop start closures --kind guided --task ..", "a passing retrieval clears DECAYED"):
+            self.assertIn(text, out)
+        self.assertEqual(out.count("- sources/rust.md \u00b64"), 1)
+
+    def test_variant_failure_shows_the_base_prompt_and_flag(self):
+        self.add3()
+        self.decay()
+        self.run_cli("start", "closures", "--kind", "retrieval", "--variant-of", "2", "--task", "new surface", day="2026-01-10")
+        self.run_cli("record", "closures", "--grade", "again", day="2026-01-10")
+        out = self.run_cli("repair", "closures", day="2026-01-10").stdout
+        self.assertIn("prompt 2 (variant)", out)
+        self.assertIn("Q: Q two?", out)
+        self.assertEqual(out.count("retrieval/again"), 2)
+
+    def test_lists_at_most_three_failures_and_skips_a_missing_lesson(self):
+        self.add()
+        for d in range(5):
+            self.review("closures", "again", f"2026-01-0{d + 2}")
+        out = self.run_cli("repair", "closures").stdout
+        self.assertEqual(out.count("retrieval/again"), 3)
+        self.assertNotIn("source paragraphs", out)
+
+    def test_next_points_repair_lines_at_the_command(self):
+        self.add()
+        self.decay()
+        self.assertIn("learnloop repair closures", self.run_cli("next", day="2026-01-09").stdout)
+        self.assertIn("learnloop repair closures", self.run_cli("resume", day="2026-01-09").stdout)
+
+
+
 if __name__ == "__main__":
     unittest.main()

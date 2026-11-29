@@ -36,6 +36,12 @@ A target is `open` until every linked item meets the level, no linked item is `D
 - `transfer`: the same skill on a task that differs in a way that matters: new context, new constraint, or an inverted question. A reworded copy of the lesson's example is not transfer.
 - `retrieval`: a scheduled review answered from memory before anything was shown. Only this kind moves the review schedule.
 
+## Reviews
+
+`learnloop due` asks one prompt per item, the one asked least recently, so a pass is not the memory of a single question. An item whose last two retrievals both passed with no hints and neither a variant is due for a variant: the agent writes a task that tests the same skill on a different surface and opens it with `learnloop start <id> --kind retrieval --variant-of <n> --task ..`. The grader judges a variant against the base prompt and its reference answer. A variant is a retrieval. It moves the schedule like any other, and a failed one decays the item like any failed delayed retrieval.
+
+`due` lists decayed items first, then the most overdue, and shows at most the daily cap (`learnloop config review-cap <n>`, default 20, 0 for none) minus the retrievals already recorded today. The rest stay due and nothing is rescheduled. The stage stays `review` while anything is due. After a failed review, `learnloop repair <id>` prints what to fix.
+
 ## Grades
 
 - `again`: wrong, or could not produce it.

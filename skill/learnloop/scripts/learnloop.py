@@ -58,6 +58,8 @@ MAX_QUOTE_WORDS = 40
 MAX_QUOTES = 3
 MIN_LOOK_FOR = 2
 RESUBMIT_NOTE = "resubmitted after grader feedback"
+DEFAULT_REVIEW_CAP = 20  # most items `due` presents per day; `config review-cap` changes it
+REPAIR_EVIDENCE = 3  # failed evidence entries `repair` lists
 START_EASE = 2.5
 MIN_EASE = 1.3
 
@@ -192,6 +194,14 @@ def grader_argv(ws: Path) -> list:
 def grader_required(ws: Path) -> bool:
     """True when this workspace has a grader (config key present, or env var set)."""
     return bool(os.environ.get("LEARNLOOP_GRADER", "").strip()) or "grader" in load_config(ws)
+
+
+def review_cap(ws: Path) -> int:
+    """The daily review cap: 0 means no cap."""
+    cap = load_config(ws).get("review_cap", DEFAULT_REVIEW_CAP)
+    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
+        raise Fail(f"{CONFIG_REL}: 'review_cap' must be an integer of 0 or more")
+    return cap
 
 
 NO_GRADER_NOTICE = ("no independent grader is configured, so levels are teacher-graded. "
@@ -649,14 +659,49 @@ def due_items(state: dict, on: dt.date) -> list:
     return sorted(rows, key=lambda r: (r[1]["srs"]["due"], r[0]))
 
 
+def pick_prompt(item: dict):
+    """The 1-based index of the prompt to ask this time: never asked first, then the one asked
+    longest ago, ties by index. None when the item has no prompts."""
+    count = len(item.get("prompts") or [])
+    if not count:
+        return None
+    last = {}
+    for e in item["evidence"]:
+        if e["kind"] == "retrieval" and isinstance(e.get("prompt_index"), int):
+            last[e["prompt_index"]] = max(last.get(e["prompt_index"], ""), e["date"])
+    return min(range(1, count + 1), key=lambda k: (k in last, last.get(k, ""), k))
+
+
+def variant_due(item: dict) -> bool:
+    """True when the last two retrievals both passed with no hints and neither was a variant."""
+    last = [e for e in item["evidence"] if e["kind"] == "retrieval"][-2:]
+    return bool(item.get("prompts")) and len(last) == 2 and all(
+        is_pass(e) and e["hints"] == 0 and not e.get("variant") for e in last)
+
+
+def ordered_due(state: dict, on: dt.date, required: bool) -> list:
+    """Due items with DECAYED first, then most overdue first, then by id."""
+    def key(row):
+        i, it = row
+        return (not gates(it, required)["decayed"], it["srs"]["due"], i)
+    return sorted(due_items(state, on), key=key)
+
+
+def retrievals_on(state: dict, on: dt.date) -> int:
+    return sum(1 for it in state["items"].values() for e in it["evidence"]
+               if e["kind"] == "retrieval" and e["date"] == on.isoformat())
+
+
 def cmd_due(args) -> None:
     ws = find_workspace(Path.cwd())
     state = load(ws)
     on = today()
-    rows = due_items(state, on)
+    required = grader_required(ws)
+    rows = ordered_due(state, on, required)
     if args.json:
         print(json.dumps([{"id": i, "title": it["title"], "due": it["srs"]["due"],
-                           "lesson": it["lesson"], "prompts": [p["q"] for p in it["prompts"]]}
+                           "lesson": it["lesson"], "prompts": [p["q"] for p in it["prompts"]],
+                           "ask_index": pick_prompt(it), "variant": variant_due(it)}
                           for i, it in rows], indent=2, ensure_ascii=False))
         return
     if not rows:
@@ -665,17 +710,43 @@ def cmd_due(args) -> None:
                else "no taught items yet" if state["items"] else "no items yet")
         print(f"nothing due on {on} ({nxt})")
         return
-    print(f"{len(rows)} item(s) due on {on}. Ask from memory; do not show the lesson first.\n")
-    for i, it in rows:
+    cap = review_cap(ws)
+    shown = rows
+    if cap and not args.no_cap:
+        shown = rows[:max(0, cap - retrievals_on(state, on))]
+    deferred = len(rows) - len(shown)
+    if shown:
+        print(f"{len(shown)} item(s) due on {on}. Ask from memory; do not show the lesson first.\n")
+    else:
+        print(f"{len(rows)} item(s) due on {on}, but today's daily cap of {cap} reviews is used up.")
+    for i, it in shown:
         overdue = (on - dt.date.fromisoformat(it["srs"]["due"])).days
         tag = f" (overdue {overdue}d)" if overdue else ""
-        print(f"- {i}: {it['title']}{tag}")
-        for p in it["prompts"]:
-            print(f"    Q: {p['q']}")
-        if not it["prompts"]:
+        decay = " DECAYED" if gates(it, required)["decayed"] else ""
+        print(f"- {i}: {it['title']}{tag}{decay}")
+        ask = pick_prompt(it)
+        if ask is None:
             print("    (no prompts recorded: ask the learner to explain it from memory)")
-    print("\nafter each item: learnloop record <id> --kind retrieval --grade again|hard|good|easy")
-    print("answers: learnloop show <id>")
+            continue
+        count = len(it["prompts"])
+        if variant_due(it):
+            print(f"    ask prompt {ask} of {count} as a variant")
+            print(f"    base Q: {it['prompts'][ask - 1]['q']}")
+            print("    ask a variant: same skill, different surface (new numbers, names, context, or the "
+                  "question inverted). Open it with: "
+                  f"learnloop start {i} --kind retrieval --variant-of {ask} --task \"<your variant>\"")
+            others = [p for n, p in enumerate(it["prompts"], 1) if n != ask] if args.all else []
+        else:
+            print(f"    ask prompt {ask} of {count}")
+            others = it["prompts"] if args.all else [it["prompts"][ask - 1]]
+        for p in others:
+            print(f"    Q: {p['q']}")
+    if shown:
+        print("\nafter each item: learnloop record <id> --kind retrieval --grade again|hard|good|easy")
+        print("answers: learnloop show <id>")
+        print("a failed review: learnloop repair <id>")
+    if deferred:
+        print(f"\n{deferred} more due, deferred by the daily cap of {cap} (learnloop due --no-cap)")
 
 
 def cmd_show(args) -> None:
@@ -694,6 +765,16 @@ def cmd_start(args) -> None:
         raise Fail(f"'{args.id}' already has an open attempt ({open_att['kind'] or 'kind not set'}: "
                    f"{open_att['task'] or 'no task'}, {len(open_att['hints'])} hint(s)). "
                    "Record it with `learnloop record`, or pass --replace to abandon it.")
+    if args.variant_of is not None:
+        if args.kind != "retrieval":
+            raise Fail("--variant-of needs --kind retrieval")
+        if not (args.task or "").strip():
+            raise Fail("--variant-of needs --task, the variant you wrote")
+        count = len(item.get("prompts") or [])
+        if not 1 <= args.variant_of <= count:
+            raise Fail(f"--variant-of {args.variant_of} is not a prompt of '{args.id}' "
+                       f"(it has {count}: 1 to {count})" if count else
+                       f"'{args.id}' has no prompts to make a variant of")
     failed = (open_att or {}).get("grading", {}).get("verdict") == "fail"
     if open_att and args.replace and failed:
         on = today()
@@ -705,6 +786,8 @@ def cmd_start(args) -> None:
                                  "note": note, "answer": open_att.get("answer", ""),
                                  "graded_by": grading["by"], "verdict": "fail",
                                  "reasons": grading["reasons"]})
+        if open_att.get("variant_of") and kind == "retrieval":
+            item["evidence"][-1].update(prompt_index=open_att["variant_of"], variant=True)
         if kind == "retrieval" and item.get("srs"):
             reschedule(item["srs"], "again", on)
         journal(ws, "record", args.id, f"{kind}/again, {hints} hint(s), graded by {grading['by']}. {note} "
@@ -713,9 +796,14 @@ def cmd_start(args) -> None:
     item["attempt"] = {"kind": args.kind, "task": args.task, "started": today().isoformat(), "hints": []}
     if args.rubric:
         item["attempt"]["rubric"] = args.rubric
+    if args.variant_of is not None:
+        item["attempt"]["variant_of"] = args.variant_of
     save(ws, state)
-    journal(ws, "start", args.id, f"{args.kind}: {args.task}" + (" [rubric set]" if args.rubric else ""))
+    journal(ws, "start", args.id, f"{args.kind}: {args.task}" + (" [rubric set]" if args.rubric else "")
+            + (f" [variant of prompt {args.variant_of}]" if args.variant_of is not None else ""))
     print(f"attempt open on '{args.id}' ({args.kind}). Log each hint as you give it: learnloop hint {args.id}")
+    if args.variant_of is not None:
+        print(f"  variant of prompt {args.variant_of}: the grader will judge it against that prompt's reference answer")
 
 
 def cmd_hint(args) -> None:
@@ -775,6 +863,20 @@ def cmd_record(args) -> None:
     elif override is not None:
         print("note: --override ignored, there is no grading to override", file=sys.stderr)
         override = None
+    variant_of = (att or {}).get("variant_of")
+    prompt_index = None
+    if args.prompt is not None and kind != "retrieval":
+        raise Fail("--prompt only goes with --kind retrieval")
+    if variant_of and kind != "retrieval":
+        raise Fail(f"this attempt is a variant of prompt {variant_of}, so it can only be recorded as retrieval")
+    if kind == "retrieval":
+        count = len(item.get("prompts") or [])
+        if args.prompt is not None and not 1 <= args.prompt <= count:
+            raise Fail(f"--prompt {args.prompt} is not a prompt of '{args.id}' "
+                       + (f"(it has {count}: 1 to {count})" if count else "(it has none)"))
+        if variant_of and args.prompt is not None and args.prompt != variant_of:
+            raise Fail(f"this attempt is a variant of prompt {variant_of}, not prompt {args.prompt}")
+        prompt_index = variant_of or args.prompt or (None if was_planned else pick_prompt(item))
     item.pop("attempt", None)
     counted = len(att["hints"]) if att else 0
     hints = max(args.hints or 0, counted)
@@ -791,6 +893,10 @@ def cmd_record(args) -> None:
         evidence["reasons"] = grading["reasons"]
     if overridden:
         evidence["override"] = override
+    if prompt_index:
+        evidence["prompt_index"] = prompt_index
+    if variant_of:
+        evidence["variant"] = True
     item["evidence"].append(evidence)
     placed = was_planned and gates(item, required, as_taught=True)["independent"]
     if placed:
@@ -802,7 +908,8 @@ def cmd_record(args) -> None:
         reschedule(item["srs"], args.grade, on)
     save(ws, state)
     tag = f", graded by {graded_by}" + (f" (overridden: {override})" if overridden else "")
-    journal(ws, "record", args.id, f"{kind}/{args.grade}, {hints} hint(s){tag}. {note}")
+    journal(ws, "record", args.id, f"{kind}/{args.grade}, {hints} hint(s){tag}. {note}"
+            + (f" [variant of prompt {variant_of}]" if variant_of else ""))
     g = gates(item, required)
     change = f"{before} -> {g['level']}" if before != g["level"] else g["level"]
     after = f"next review {item['srs']['due']}" if item.get("srs") else "still planned, evidence kept"
@@ -904,6 +1011,12 @@ def packet_inputs(item: dict) -> tuple:
     if not task.strip():
         raise Fail("the attempt has no task. Open it with `learnloop start <id> --kind .. --task ..`")
     rubric = (att.get("rubric") or "").strip()
+    variant_of = att.get("variant_of")
+    if not rubric and variant_of and att.get("kind") == "retrieval" and variant_of <= len(item.get("prompts") or []):
+        base = item["prompts"][variant_of - 1]
+        rubric = (f"The task is a variant of the question below, so the answer must show the same skill on the "
+                  f"new surface and agree in substance with the reference answer.\n"
+                  f"Question: {base['q']}\nReference answer: {base['a']}")
     if not rubric:
         if att.get("kind") == "retrieval" and item.get("prompts"):
             rubric = ("The answer must agree in substance with the reference answer for the question "
@@ -1052,6 +1165,21 @@ def cmd_config(args) -> None:
             print(f"LEARNLOOP_GRADER is set and overrides the file: {env}")
         elif "grader" not in cfg:
             print("no grader configured")
+        cap = review_cap(ws)
+        default = " (default)" if "review_cap" not in cfg else ""
+        print(f"review cap: {cap if cap else 'none'}{default}")
+        return
+    if args.ccmd == "review-cap":
+        try:
+            cap = int(args.n)
+        except ValueError:
+            cap = -1
+        if cap < 0:
+            raise Fail("review-cap must be an integer of 0 or more (0 means no cap)")
+        cfg["review_cap"] = cap
+        save_config(ws, cfg)
+        journal(ws, "config", "", f"review cap set: {cap if cap else 'none'}")
+        print(f"review cap set: {cap}" if cap else "review cap set: none (due shows everything)")
         return
     if args.clear:
         if args.grader_argv:
@@ -1121,16 +1249,87 @@ def cmd_status(args) -> None:
         print(NO_GRADER_NOTICE)
 
 
+def failed_evidence(item: dict) -> list:
+    return [e for e in item["evidence"] if not is_pass(e)]
+
+
+def repair_hint(state: dict, item_id: str) -> str:
+    """Points a repair line at `learnloop repair` when the item has failed evidence to work from."""
+    return f"; run: learnloop repair {item_id}" if failed_evidence(state["items"][item_id]) else ""
+
+
+def cmd_repair(args) -> None:
+    ws = find_workspace(Path.cwd())
+    item = get_item(load(ws), args.id)
+    failed = failed_evidence(item)
+    if not failed:
+        print(f"nothing to repair for '{args.id}'")
+        return
+    g = gates(item, grader_required(ws))
+    out = [f"# Repair packet: {args.id}", "",
+           f"title: {item['title']}",
+           f"level: {g['level']}" + ("  DECAYED: a delayed retrieval failed" if g["decayed"] else ""), "",
+           f"## Most recent failed evidence (up to {REPAIR_EVIDENCE})"]
+    for e in reversed(failed[-REPAIR_EVIDENCE:]):
+        extra = ""
+        if e.get("prompt_index"):
+            extra = f", prompt {e['prompt_index']}" + (" (variant)" if e.get("variant") else "")
+        out.append(f"- {e['date']} {e['kind']}/{e['grade']}, {e['hints']} hint(s){extra}"
+                   + (f": {e['note']}" if e.get("note") else ""))
+    out.append("")
+    last = next((e for e in reversed(failed) if e["kind"] == "retrieval"), None)
+    if last:
+        out.append("## Most recent failed retrieval")
+        n = last.get("prompt_index")
+        if isinstance(n, int) and 1 <= n <= len(item["prompts"]):
+            p = item["prompts"][n - 1]
+            out += [f"prompt {n} of {len(item['prompts'])}" + (" (the variant task is in the note above)"
+                                                               if last.get("variant") else ""),
+                    f"Q: {p['q']}", f"reference answer: {p['a']}"]
+        else:
+            out.append("the prompt asked was not recorded")
+        if last.get("answer"):
+            out += ["learner's answer, verbatim:", last["answer"]]
+        out.append("")
+    open_misc = [m for m in item.get("misconceptions", []) if not m["resolved"]]
+    out.append("## Open misconceptions")
+    if open_misc:
+        for m in open_misc:
+            out.append(f"- #{m['n']}: {m['belief']}" + (f" (correct: {m['correct']})" if m.get("correct") else ""))
+    else:
+        out.append("none")
+    out.append("")
+    lesson = item.get("lesson")
+    out += ["## Lesson", lesson or "no lesson recorded"]
+    path = ws / lesson if lesson else None
+    refs = []
+    if path and path.is_file():
+        for m in SOURCE_REF_RE.finditer(path.read_text(errors="replace")):
+            ref = f"sources/{m.group(1)}.md ¶{m.group(2)}"
+            if ref not in refs:
+                refs.append(ref)
+    if refs:
+        out += ["source paragraphs cited in the lesson:"] + [f"- {r}" for r in refs]
+    out += ["", "## Steps",
+            "1. Name what failed: the specific prompt and what the answer lacked.",
+            "2. Send the learner to the cited source paragraph, not the whole lesson.",
+            f"3. One guided attempt on a new task that needs the missing piece "
+            f"(`learnloop start {args.id} --kind guided --task ..`).",
+            "4. Record it. The schedule brings the item back; a passing retrieval clears DECAYED."]
+    print("\n".join(out))
+
+
 def cmd_next(args) -> None:
     ws = find_workspace(Path.cwd())
-    data = next_data(load(ws), grader_required(ws))
+    state = load(ws)
+    data = next_data(state, grader_required(ws))
     if args.json:
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return
     out = []
     if data["repair"]:
         out.append("## Repair first")
-        out += [f"- {r['id']}: {r['title']} ({r['why']})" for r in data["repair"]]
+        out += [f"- {r['id']}: {r['title']} ({r['why']}){repair_hint(state, r['id'])}" for r in data["repair"]]
         out.append("")
     if data["empty"]:
         out.append("The map is empty: nothing is planned. Propose one from the mission with `learnloop plan`.")
@@ -1150,7 +1349,7 @@ def cmd_next(args) -> None:
                    + ", ".join(f"{u['id']} ({u['level']})" for u in r["unmet"]))
     if not data["blocked"]:
         out.append("none")
-    ready = ready_targets(ws, load(ws))
+    ready = ready_targets(ws, state)
     if ready:
         out.append("")
         out += ready_lines(ready)
@@ -1290,7 +1489,7 @@ def cmd_resume(args) -> None:
     out.append("## Next to teach")
     if nxt["repair"]:
         out.append("Repair first:")
-        out += [f"- {r['id']}: {r['title']} ({r['why']})" for r in nxt["repair"]]
+        out += [f"- {r['id']}: {r['title']} ({r['why']}){repair_hint(state, r['id'])}" for r in nxt["repair"]]
     if nxt["ready"]:
         out += [f"- {r['id']}: {r['title']}" + (" [planned, lesson prepared]" if r.get("prepared") else "")
                 + (f" - {r['why']}" if r["why"] else "") for r in nxt["ready"][:3]]
@@ -2917,6 +3116,24 @@ def item_mode(item: dict) -> str:
     return mode if mode in LESSON_MODES else "unknown"
 
 
+def variation_data(items: dict) -> dict:
+    """Stored-prompt and variant reviews, and the items whose latest variant failed after a stored pass."""
+    stored, variant, slipped = [], [], []
+    for i, it in sorted(items.items()):
+        reviews = [e for e in it["evidence"] if e["kind"] == "retrieval"]
+        stored += [e for e in reviews if not e.get("variant")]
+        variant += [e for e in reviews if e.get("variant")]
+        latest = next((n for n in range(len(reviews) - 1, -1, -1) if reviews[n].get("variant")), None)
+        if latest is None or is_pass(reviews[latest]):
+            continue
+        before = [e for e in reviews[:latest] if not e.get("variant")]
+        if before and is_pass(before[-1]):
+            slipped.append(i)
+    return {"stored": rate(sum(is_pass(e) for e in stored), len(stored)),
+            "variant": rate(sum(is_pass(e) for e in variant), len(variant)),
+            "variant_failed_after_stored_pass": slipped}
+
+
 def stats_data(state: dict, required: bool, on: dt.date) -> dict:
     items = {i: it for i, it in state["items"].items() if not is_planned(it)}
 
@@ -2959,6 +3176,7 @@ def stats_data(state: dict, required: bool, on: dt.date) -> dict:
         "days_taught_to_independent": {"items": len(days), "median": median(days) if days else None},
         "grading": {"by_independent_grader": rate(by_grader, len(assessed)),
                     "overrides": sum(1 for e in assessed if e.get("override"))},
+        "prompt_variation": variation_data(items),
         "levels": level_counts(levels),
         "item_count": len(levels),
         "attention": attention_rows(state, required, on),
@@ -2992,6 +3210,13 @@ def cmd_stats(args) -> None:
         print(f"{k.ljust(width)}  {v}")
     levels = [l for l, n in data["levels"].items() for _ in range(n)]
     print("\n" + (progress_line(levels) if levels else "progress: no items yet"))
+    var = data["prompt_variation"]
+    print("\n## Prompt variation")
+    print(f"Stored-prompt reviews  {fmt_rate(var['stored'])}")
+    print(f"Variant reviews        {fmt_rate(var['variant'])}")
+    slipped = var["variant_failed_after_stored_pass"]
+    print(f"Latest variant failed after passing stored prompts: {', '.join(slipped) if slipped else 'none'}"
+          + (f" ({len(slipped)})" if slipped else ""))
     print("\n## Needs attention")
     for r in data["attention"]:
         print(f"- {r['id']}: {r['reason']} ({r['detail']}). Suggest: {r['suggestion']}.")
@@ -3063,7 +3288,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("due", help="list items due for review today")
     s.add_argument("--json", action="store_true")
+    s.add_argument("--all", action="store_true", help="print every prompt of each item, not only the one to ask")
+    s.add_argument("--no-cap", action="store_true", help="show everything due, ignoring the daily review cap")
     s.set_defaults(fn=cmd_due)
+
+    s = sub.add_parser("repair", help="packet for repairing one item after a failed review")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_repair)
 
     s = sub.add_parser("show", help="print one item with answers, evidence and gates")
     s.add_argument("id")
@@ -3078,6 +3309,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--task", required=True, help="the task as given to the learner")
     s.add_argument("--replace", action="store_true", help="abandon an attempt that is already open")
     s.add_argument("--rubric", help="what a correct answer must show; fixed now so it cannot be fitted to the answer")
+    s.add_argument("--variant-of", type=int, metavar="N",
+                   help="with --kind retrieval: the task is a variant of the item's prompt N (1-based)")
     s.set_defaults(fn=cmd_start)
 
     s = sub.add_parser("hint", help="log one hint at the moment it is given")
@@ -3094,6 +3327,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("id")
     s.add_argument("--kind", choices=KINDS, help="defaults to the open attempt's kind")
     s.add_argument("--grade", required=True, choices=GRADES)
+    s.add_argument("--prompt", type=int, metavar="N",
+                   help="with --kind retrieval: the 1-based prompt that was asked (default: the one `due` picks)")
     s.add_argument("--hints", type=int, help="hints needed; logged hints win if there were more")
     s.add_argument("--note", help="what the learner actually did")
     s.add_argument("--override", metavar="REASON",
@@ -3113,11 +3348,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--by", help="with --verdict-json: who graded it")
     s.set_defaults(fn=cmd_grade)
 
-    s = sub.add_parser("config", help="workspace settings (the grader command)")
+    s = sub.add_parser("config", help="workspace settings (the grader command, the daily review cap)")
     cs = s.add_subparsers(dest="ccmd", required=True)
     c = cs.add_parser("grader", help="set the grader command: config grader -- <argv...>")
     c.add_argument("--clear", action="store_true", help="remove the grader")
     c.set_defaults(grader_argv=[])
+    c = cs.add_parser("review-cap", help="most items `due` presents per day (0 means no cap, default 20)")
+    c.add_argument("n")
     cs.add_parser("show", help="print state/config.json")
     s.set_defaults(fn=cmd_config)
 

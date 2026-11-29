@@ -4,7 +4,7 @@ A learning pipeline that runs in any coding agent: pi, Codex CLI, opencode, Clau
 
 | Addition | What it does | Owned by |
 |---|---|---|
-| Spaced review | Says what is due today and reschedules after each review | `learnloop due`, `record` |
+| Spaced review | Says what is due today and reschedules after each review. Rotates prompts, asks for variants, caps the daily load and packs a repair for failed reviews | `learnloop due`, `record`, `repair`, `config review-cap` |
 | Source ingestion | Turns a URL, PDF, HTML, text or subtitle file into citable numbered paragraphs | `learnloop ingest` |
 | Assessment gates | Derives `taught` / `guided` / `independent` / `mastered` from recorded evidence | `learnloop record`, `status` |
 | Export | Obsidian notes for proven items, Anki TSV for retrieval prompts | `learnloop export` |
@@ -51,7 +51,9 @@ You can run the CLI yourself at any time:
 ```bash
 learnloop resume     # where things stand, starting with the stage
 learnloop stage      # cold-start, review, continue, graduate or maintain, and why
-learnloop due        # what to review today
+learnloop due        # what to review today: one prompt per item, capped per day (--all, --no-cap)
+learnloop repair <id>   # after a failed review: the failed prompt, the cited source paragraphs, the repair steps
+learnloop config review-cap 20  # most items `due` presents per day (0 means no cap)
 learnloop status     # level and next review per item, plus a progress line
 learnloop next       # what to teach next: repair, ready, blocked
 learnloop map        # the competency map in prerequisite order (--mermaid for a graph)
@@ -149,6 +151,7 @@ tests/                          python3 -m unittest discover -s tests
 - `record` refuses a grade that contradicts the grader's verdict (`fail` needs `again`, `pass` forbids it) unless `--override "<reason>"` is given. An overridden attempt is teacher-graded.
 - When a grader is configured, `independent` and `transfer` evidence counts only if it was not graded by the teacher. With none configured, levels are teacher-graded and `status` says so.
 - A retry after a `fail` grading is logged as a hint, and `start --replace` records an abandoned `fail`-graded attempt as `again` evidence, so failed attempts cannot be erased.
+- `due` asks one prompt per item (the least recently asked) and shows at most the daily review cap (default 20, `learnloop config review-cap <n>`) minus today's reviews, decayed items first. After two clean passes it asks the agent for a variant (`start --variant-of`). Variants and rotation change nothing about the schedule.
 - `grade --verdict-json` is refused when a grader is configured. `grade --packet` is always allowed.
 - Planned items are on the map but not taught. They have no schedule and are never due. A prerequisite is satisfied only when it is assumed, `independent` or `mastered`.
 - `requires` and `plan` refuse unknown ids, self reference and cycles.

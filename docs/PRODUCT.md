@@ -74,9 +74,9 @@ A session never picks its stage. The stage is derived from the workspace:
 |---|---|---|---|---|
 | Scheduler | Each item comes back just before it would be forgotten | built | Pass rate on reviews at 7 days and later; reviews per day | Intervals are fixed SM-2 steps. Fit them to the learner's own results once there is enough data |
 | Retrieval session | The learner answers from memory before seeing anything | built | Reviews recorded with a hint; reviews where the answer was shown first | The agent asks, waits, then shows |
-| Prompt variation | A review tests the skill, not the memory of one question | missing | Pass on a familiar prompt followed by a fail on a new one | Generate a variant from the rubric at review time and have the grader judge it |
-| Decay repair | A failed review leads to a targeted fix, not a repeat of the lesson | partial | Reviews needed to recover a decayed item | `DECAYED` and repair-first selection are built. What the repair consists of is left to the agent |
-| Load control | A backlog does not end the habit | missing | Days with more reviews due than the learner finishes | Daily cap, oldest and weakest first |
+| Prompt variation | A review tests the skill, not the memory of one question | built | Pass on a familiar prompt followed by a fail on a new one (`stats` lists these items) | `due` rotates the stored prompts and asks for an agent-written variant after two clean passes. `start --variant-of` has the grader judge it against the base prompt. The variant is only as good as the agent's writing |
+| Decay repair | A failed review leads to a targeted fix, not a repeat of the lesson | built | Reviews needed to recover a decayed item | `DECAYED`, repair-first selection and `learnloop repair <id>` are built. The packet names the failed prompt and the cited source paragraphs. The agent still carries out the repair |
+| Load control | A backlog does not end the habit | built | Days with more reviews due than the learner finishes | Daily cap (`config review-cap`, default 20), decayed first, then most overdue. Deferred items stay due |
 | Reminders | The learner knows a review is due | missing, low priority | | |
 
 **Coupling inside the stage.** All five modules read and write the same schedule and evidence records. Prompt variation reuses the grader from Assessment through the workspace's grader configuration, not through shared code paths in a session.
@@ -111,10 +111,9 @@ Used by every stage and owned by none.
 
 ## What to build next, in order
 
-Done: targets with item links and capstones, `graduate`, learner context with the example rule, `prepare`, and `learnloop stage`.
+Done: targets with item links and capstones, `graduate`, learner context with the example rule, `prepare`, `learnloop stage`, and the Review stage (prompt rotation, variants, the daily cap and `learnloop repair`).
 
-1. **Prompt variation** (Review).
-2. **Load control** (Review). A daily cap so a backlog does not end the habit.
-3. **Maintenance and retrospective** (Graduate). Long intervals for graduated targets, and what the next workspace should do differently.
-4. **Source links on items** (Decomposition). Link each item to the source paragraphs that cover it.
-5. **Discovery of sources** (Source acquisition). Today it is left to the agent.
+1. **Maintenance and retrospective** (Graduate). Long intervals for graduated targets, and what the next workspace should do differently.
+2. **Source links on items** (Decomposition). Link each item to the source paragraphs that cover it.
+3. **Discovery of sources** (Source acquisition). Today it is left to the agent.
+4. **Reminders** (Review, low priority).
