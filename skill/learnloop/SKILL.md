@@ -67,7 +67,13 @@ Your context is disposable. It may be compacted, or the session may end, at any 
 
 ## Intake
 
-Ask at most three questions before you write `MISSION.md`. Fill everything else with stated defaults, and tell the learner which lines are defaults they can strike. Never ask about the learner's environment. When they volunteer a fact about it, record it with `learnloop context add`. Each "Success looks like" line becomes a target.
+Your first reply to a new learner is questions, and nothing else. Do not explain the topic, propose a route or create files first: what you would say depends on the answers. Ask these in one message, in the learner's language:
+
+1. What do you want to be able to do when you are done? Ask for something you could watch them do.
+2. What do you already know or do in this area?
+3. Is there a deadline or a limit on time?
+
+Three questions at most. Drop one the learner has already answered. If the learner says not to ask, skip them. Then write `MISSION.md`. Fill everything the answers do not cover with stated defaults, and tell the learner which lines are defaults they can strike. Use answer 2 to choose where placement starts. Never ask about the learner's environment. When they volunteer a fact about it, record it with `learnloop context add`. Each "Success looks like" line becomes a target.
 
 ## The map
 

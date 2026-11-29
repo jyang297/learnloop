@@ -69,9 +69,18 @@ WORKSPACE_AGENTS_MD = """# Teaching workspace
 This directory is a learnloop teaching workspace. Whatever agent you are, load
 the `learnloop` skill before doing anything else and follow it.
 
+If your harness has no skill by that name, read this file in full and follow it:
+
+    {skill}
+
+If that file does not exist, learnloop was installed somewhere else. Ask the
+user where, and read `SKILL.md` there.
+
 Start every session with:
 
     learnloop resume
+
+If `learnloop` is not on PATH, run `python3 {cli}` in its place.
 
 Run it again whenever your context has been compacted or summarised, or you are
 unsure where the session stands. It prints the mission, what is due, any attempt
@@ -534,7 +543,8 @@ def cmd_init(args) -> None:
     save(ws, {"version": 1, "items": {}})
     agents = ws / "AGENTS.md"
     if not agents.exists():
-        agents.write_text(WORKSPACE_AGENTS_MD)
+        cli = Path(__file__).resolve()
+        agents.write_text(WORKSPACE_AGENTS_MD.format(skill=cli.parent.parent / "SKILL.md", cli=cli))
     print(f"initialised teaching workspace at {ws}")
     print("next: interview the learner and write MISSION.md (see teach/MISSION-FORMAT.md)")
 

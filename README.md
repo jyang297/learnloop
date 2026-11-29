@@ -37,6 +37,22 @@ Nothing depends on a particular harness.
 
 Links the skill into `~/.agents/skills/learnloop` and the CLI into `~/.local/bin/learnloop`. Add `--claude` to also link into `~/.claude/skills`. `--uninstall` removes the links. Nothing is copied, so edits in this repo take effect immediately.
 
+### If you do not know which agent you will use
+
+learnloop needs two things from an agent: it can read files, and it can run shell commands. A chat window with no shell cannot run it.
+
+1. Install `python3` (3.9 or later) and `git`. Clone this repo and run `./install.sh`. On Windows, run it inside WSL or Git Bash.
+2. Make an empty directory, open your agent in it, and say what you want to learn and that it should use the learnloop skill.
+3. If the agent says it has no such skill, tell it to read `skill/learnloop/SKILL.md` in the clone and follow it. From the second session on this is not needed: `learnloop init` writes an `AGENTS.md` into the directory that names that file, and most agents read `AGENTS.md` on their own.
+
+| Agent | Finds the skill by itself |
+|---|---|
+| pi, Codex CLI, opencode | Yes, from `~/.agents/skills` |
+| Claude Code | After `./install.sh --claude` |
+| Anything else that can run commands | Through the workspace `AGENTS.md`, or by being told the path once |
+
+Independent grading needs one more step, because the command differs per agent. See Configuring a grader. Without it everything works and the teaching agent grades alone.
+
 ## Use
 
 ```bash

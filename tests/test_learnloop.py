@@ -46,6 +46,8 @@ class InitTests(Workspace):
         for d in ("state", "lessons", "reference", "assets", "sources"):
             self.assertTrue((self.ws / d).is_dir(), d)
         agents = (self.ws / "AGENTS.md").read_text()
+        self.assertIn("skill/learnloop/SKILL.md", agents)
+        self.assertIn("scripts/learnloop.py", agents)
         self.assertIn("learnloop resume", agents)
         self.assertIn("compacted", agents)
         self.assertFalse((self.ws / "MISSION.md").exists(), "the mission must come from an interview")
