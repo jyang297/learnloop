@@ -35,11 +35,11 @@ A session never picks its stage. The stage is derived from the workspace:
 
 | Module | Goal | Status | How to measure | How to improve |
 |---|---|---|---|---|
-| Intake | A mission with success criteria that can each pass or fail | partial | Questions asked before the mission exists; criteria that turned out untestable at Graduate | Cap the interview at three questions. Fill the rest with stated defaults the learner can strike. Each criterion becomes a target with an id (`learnloop target add`) |
+| Intake | A mission with success criteria that can each pass or fail | built | Questions asked before the mission exists; criteria that turned out untestable at Graduate | The skill caps the interview at three questions and fills the rest with stated defaults the learner can strike. Each criterion becomes a target with an id (`learnloop target add`). Following the cap is up to the agent |
 | Learner context | A record of facts the learner stated, and nothing else | built | Sentences in lessons that assert a fact about the learner with no record behind it | `learnloop context add` writes `state/context.json` from the learner's words only. Lessons may use these facts, or an explicitly hypothetical scenario, or the source's own example, and lint enforces it |
-| Source acquisition | The best existing material is in the workspace before anything is written | partial | Share of map items covered by a qualifying source | Search for the subject's own documentation first. Record why each source was chosen. `ingest` is built; discovery is left to the agent |
+| Source acquisition | The best existing material is in the workspace before anything is written | built | Share of map items covered by a qualifying source (`learnloop source coverage`) | The skill says where to look first: the subject's own documentation, then a standard reference, then a practitioner write-up. It records why each source was chosen. `ingest` is built; the search itself is left to the agent |
 | Source tiering | One decision per source on whether lessons may lean on it | built | Tier changes after the first lesson; lessons rewritten because a tier was wrong | Propose tiers in one batch, with one sentence each |
-| Decomposition | A map of 8 to 20 items, each one short lesson, with prerequisites | partial | Map edits after teaching starts; items never taught; items with no source; items that serve no target | Items link to the target they serve (`learnloop target link`). The link to source paragraphs is missing |
+| Decomposition | A map of 8 to 20 items, each one short lesson, with prerequisites | built | Map edits after teaching starts; items never taught; items with no source; items that serve no target (`learnloop retro` and `source coverage` report these) | Items link to the target they serve (`learnloop target link`) and to the sources that cover them (`--sources`, `learnloop source link`). The link stops at the source, not at its paragraphs |
 | Placement | The real starting point, in three to five cold tasks | built | Placed-out items that later fail a retrieval; lessons passed first time with no hints | Start from the most advanced claimed item and move down on failure |
 
 **Coupling inside the stage.** Decomposition reads the mission's criteria and the ingested sources. Placement reads the map. Intake, Learner context and Decomposition can run as one conversation.
@@ -92,10 +92,10 @@ A session never picks its stage. The stage is derived from the workspace:
 |---|---|---|---|---|
 | Gates | `mastered` means independent, transferred and retained | built | Mastered items that later decay | Derived from evidence on every call |
 | Target graduation | Each target is shown met, or shown not met | built | Targets with no linked item; targets met on paper that the learner cannot do; items that slipped after graduation | `learnloop target` and `graduate`. One optional capstone task per target, graded independently. `graduations/<id>.md` holds the evidence |
-| Outcome report | Honest numbers on what happened | partial | | `stats` exists. Its first-attempt rate counts placed-out items, which inflates it |
+| Outcome report | Honest numbers on what happened | built | | `stats`. Its first-attempt rate counts taught items only; placed-out items are reported as a separate count |
 | Export | Notes and cards outside the workspace | built | Exports the learner opens again | Obsidian and Anki |
-| Maintenance | Retention after graduation at a much lower cost | missing | Retention at 90 days | Longer intervals, mission-critical items only |
-| Retrospective | The next workspace starts better | missing | | Which items were never needed, which sources carried the most lessons, where placement was wrong |
+| Maintenance | Retention after graduation at a much lower cost | built | Retention at 90 days | Items whose targets are all graduated wait at least `maintenance-interval` days (default 30) after a passing review. Graduating pushes them out at once. Mission-critical selection is not built |
+| Retrospective | The next workspace starts better | built | | `learnloop retro [--write]` reports unused items, source use, placement errors, assessment, review and graduation times |
 
 ## Shared kernel
 
@@ -111,9 +111,15 @@ Used by every stage and owned by none.
 
 ## What to build next, in order
 
-Done: targets with item links and capstones, `graduate`, learner context with the example rule, `prepare`, `learnloop stage`, and the Review stage (prompt rotation, variants, the daily cap and `learnloop repair`).
+Done: targets, `graduate`, learner context, `prepare`, `learnloop stage`, the Review stage, maintenance, `retro`, source links on items with `source coverage`, and the corrected outcome report.
 
-1. **Maintenance and retrospective** (Graduate). Long intervals for graduated targets, and what the next workspace should do differently.
-2. **Source links on items** (Decomposition). Link each item to the source paragraphs that cover it.
-3. **Discovery of sources** (Source acquisition). Today it is left to the agent.
-4. **Reminders** (Review, low priority).
+1. **Reminders** (Review, low priority). The learner is told when a review is due.
+2. **Live verification of the resume hooks.** The Codex, Claude Code and opencode hooks are untested against the real runtimes.
+
+## Verified live, and not
+
+A 15-turn run in pi, each turn a fresh session with a model-played learner, covered cold start from one sentence, a graded independent pass, prompt rotation across reviews, a failed review marking the item DECAYED, repair, recovery, a misconception recorded and resolved, graduation by the learner's decision, the retrospective and maintenance.
+
+Covered only by the test suite: variant reviews (the simulated learner never passed two reviews in a row), graduation of a target that is `ready`, the daily cap, and placement.
+
+Seen in that run and left as is: the grader fails a review answer that omits one point of the reference answer, so retention rates read low. The teacher can record `hard` with `--override` when the omission is a slip.

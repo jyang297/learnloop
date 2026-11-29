@@ -59,6 +59,7 @@ MAX_QUOTES = 3
 MIN_LOOK_FOR = 2
 RESUBMIT_NOTE = "resubmitted after grader feedback"
 DEFAULT_REVIEW_CAP = 20  # most items `due` presents per day; `config review-cap` changes it
+DEFAULT_MAINTENANCE_INTERVAL = 30  # days between reviews of an item whose targets are all graduated
 REPAIR_EVIDENCE = 3  # failed evidence entries `repair` lists
 START_EASE = 2.5
 MIN_EASE = 1.3
@@ -202,6 +203,14 @@ def review_cap(ws: Path) -> int:
     if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
         raise Fail(f"{CONFIG_REL}: 'review_cap' must be an integer of 0 or more")
     return cap
+
+
+def maintenance_interval(ws: Path) -> int:
+    """Days an item in maintenance waits after a passing retrieval, at least."""
+    days = load_config(ws).get("maintenance_interval", DEFAULT_MAINTENANCE_INTERVAL)
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+        raise Fail(f"{CONFIG_REL}: 'maintenance_interval' must be an integer of 1 or more")
+    return days
 
 
 NO_GRADER_NOTICE = ("no independent grader is configured, so levels are teacher-graded. "
@@ -410,6 +419,18 @@ def next_data(state: dict, required: bool) -> dict:
             reasons.append(f"leech: {lapses} lapses; {LEECH_SUGGESTION}")
         if reasons:
             repair.append({"id": i, "title": it["title"], "why": "; ".join(reasons)})
+    in_repair = {r["id"] for r in repair}
+    assess = []
+    for i, it in sorted(items.items()):
+        if is_planned(it) or i in in_repair:
+            continue
+        g = gates(it, required)
+        if g["independent"] or g["decayed"]:
+            continue
+        last = it["evidence"][-1] if it["evidence"] else None
+        assess.append({"id": i, "title": it["title"], "level": g["level"],
+                       "needs": g["needs"][0] if g["needs"] else "",
+                       "last_failed": bool(last and not is_pass(last))})
     planned = {i: it for i, it in items.items() if is_planned(it)}
     dependents = {i: sum(1 for o in planned.values() if i in requires_of(o)) for i in planned}
     ready, blocked = [], []
@@ -426,7 +447,7 @@ def next_data(state: dict, required: bool) -> dict:
             ready.append(dict(row, unlocks=dependents[i]))
     ready.sort(key=lambda r: (-r["unlocks"], r["id"]))
     blocked.sort(key=lambda r: r["id"])
-    return {"repair": repair, "ready": ready, "blocked": blocked, "empty": not planned}
+    return {"repair": repair, "assess": assess, "ready": ready, "blocked": blocked, "empty": not planned}
 
 
 def mermaid_label(text: str) -> str:
@@ -476,6 +497,31 @@ def reschedule(srs: dict, grade: str, on: dt.date) -> None:
                due=(on + dt.timedelta(days=interval)).isoformat())
 
 
+def id_in_maintenance(ws: Path, state: dict, item_id: str) -> bool:
+    return item_id in in_maintenance(state, load_targets(ws))
+
+
+def in_maintenance(state: dict, targets: dict) -> set:
+    """Ids of items linked to at least one target (as an item or as a capstone) where every target
+    they are linked to is graduated."""
+    linked = {}
+    for t in targets.values():
+        for i in [*t.get("items", []), *([t["capstone"]] if t.get("capstone") else [])]:
+            linked.setdefault(i, []).append(bool(t.get("graduated")))
+    return {i for i, flags in linked.items() if i in state["items"] and all(flags)}
+
+
+def push_to_maintenance(item: dict, on: dt.date, days: int) -> bool:
+    """Move an item's next review out to at least `days` from `on`. True when the date moved."""
+    srs = item["srs"]
+    floor = (on + dt.timedelta(days=days)).isoformat()
+    srs["interval"] = max(srs["interval"], days)
+    if srs["due"] >= floor:
+        return False
+    srs["due"] = floor
+    return True
+
+
 # ------------------------------------------------------------------- commands
 
 def cmd_init(args) -> None:
@@ -510,6 +556,7 @@ def cmd_add(args) -> None:
     if len(args.q) != len(args.a):
         raise Fail("every --q needs a matching --a")
     reqs = split_ids(args.requires)
+    slugs = check_source_slugs(ws, split_ids(args.sources))
     now = today()
     prompts = [{"q": q, "a": a} for q, a in zip(args.q, args.a)] if args.q else list(prepared.get("prompts") or [])
     mode = lesson_mode_of(_parse((ws / lesson).read_text(errors="replace"))) if lesson else "unknown"
@@ -521,8 +568,12 @@ def cmd_add(args) -> None:
             "lesson_mode": mode}
         if args.why:
             item["why"] = args.why
+        if slugs:
+            item["sources"] = slugs
     else:
         item = existing
+        if slugs:
+            item["sources"] = list(dict.fromkeys([*(item.get("sources") or []), *slugs]))
         if reqs:
             merged = requires_of(item) + [r for r in reqs if r not in requires_of(item)]
             validate_requires(state, args.id, merged)
@@ -540,7 +591,8 @@ def cmd_add(args) -> None:
         item.pop("prepared", None)
     save(ws, state)
     journal(ws, "add", args.id, item["title"] + (" (was planned)" if existing is not None else "")
-            + (" (used the prepared lesson)" if prepared else ""))
+            + (" (used the prepared lesson)" if prepared else "")
+            + (f" (sources {', '.join(slugs)})" if slugs else ""))
     kept = f"; kept {len(item['evidence'])} piece(s) of evidence" if existing is not None and item["evidence"] else ""
     print(f"added '{args.id}', first review due {item['srs']['due']}{kept}")
     if prepared:
@@ -587,14 +639,19 @@ def cmd_plan(args) -> None:
         raise Fail("item id must be dash-case: lowercase letters, digits, dashes")
     reqs = split_ids(args.requires)
     validate_requires(state, args.id, reqs)
+    slugs = check_source_slugs(ws, split_ids(args.sources))
     item = state["items"][args.id] = {
         "title": args.title, "lesson": None, "created": today().isoformat(), "prompts": [],
         "evidence": [], "srs": None, "planned": True, "requires": reqs}
     if args.why:
         item["why"] = args.why
+    if slugs:
+        item["sources"] = slugs
     save(ws, state)
-    journal(ws, "plan", args.id, args.title + (f" (requires {', '.join(reqs)})" if reqs else ""))
-    print(f"planned '{args.id}'" + (f", requires {', '.join(reqs)}" if reqs else ""))
+    journal(ws, "plan", args.id, args.title + (f" (requires {', '.join(reqs)})" if reqs else "")
+            + (f" (sources {', '.join(slugs)})" if slugs else ""))
+    print(f"planned '{args.id}'" + (f", requires {', '.join(reqs)}" if reqs else "")
+          + (f", sources {', '.join(slugs)}" if slugs else ""))
 
 
 def cmd_requires(args) -> None:
@@ -679,11 +736,12 @@ def variant_due(item: dict) -> bool:
         is_pass(e) and e["hints"] == 0 and not e.get("variant") for e in last)
 
 
-def ordered_due(state: dict, on: dt.date, required: bool) -> list:
-    """Due items with DECAYED first, then most overdue first, then by id."""
+def ordered_due(state: dict, on: dt.date, required: bool, maintenance=frozenset()) -> list:
+    """Due items with DECAYED first, then most overdue first, then by id. Within each of those
+    two classes, items in maintenance come after the rest."""
     def key(row):
         i, it = row
-        return (not gates(it, required)["decayed"], it["srs"]["due"], i)
+        return (not gates(it, required)["decayed"], i in maintenance, it["srs"]["due"], i)
     return sorted(due_items(state, on), key=key)
 
 
@@ -696,12 +754,17 @@ def cmd_due(args) -> None:
     ws = find_workspace(Path.cwd())
     state = load(ws)
     on = today()
+    closed = close_stale_attempts(ws, state, on)
     required = grader_required(ws)
-    rows = ordered_due(state, on, required)
+    maint = in_maintenance(state, load_targets(ws))
+    rows = ordered_due(state, on, required, maint)
+    for m in closed:
+        print(m, file=sys.stderr if args.json else sys.stdout)
     if args.json:
         print(json.dumps([{"id": i, "title": it["title"], "due": it["srs"]["due"],
                            "lesson": it["lesson"], "prompts": [p["q"] for p in it["prompts"]],
-                           "ask_index": pick_prompt(it), "variant": variant_due(it)}
+                           "ask_index": pick_prompt(it), "variant": variant_due(it),
+                           "maintenance": i in maint}
                           for i, it in rows], indent=2, ensure_ascii=False))
         return
     if not rows:
@@ -723,7 +786,8 @@ def cmd_due(args) -> None:
         overdue = (on - dt.date.fromisoformat(it["srs"]["due"])).days
         tag = f" (overdue {overdue}d)" if overdue else ""
         decay = " DECAYED" if gates(it, required)["decayed"] else ""
-        print(f"- {i}: {it['title']}{tag}{decay}")
+        mark = " (maintenance)" if i in maint else ""
+        print(f"- {i}: {it['title']}{tag}{decay}{mark}")
         ask = pick_prompt(it)
         if ask is None:
             print("    (no prompts recorded: ask the learner to explain it from memory)")
@@ -752,7 +816,7 @@ def cmd_due(args) -> None:
 def cmd_show(args) -> None:
     ws = find_workspace(Path.cwd())
     item = get_item(load(ws), args.id)
-    out = dict(item, gates=gates(item, grader_required(ws)))
+    out = dict(item, sources=list(item.get("sources") or []), gates=gates(item, grader_required(ws)))
     print(json.dumps(out, indent=2, ensure_ascii=False))
 
 
@@ -898,6 +962,7 @@ def cmd_record(args) -> None:
     if variant_of:
         evidence["variant"] = True
     item["evidence"].append(evidence)
+    maintained = False
     placed = was_planned and gates(item, required, as_taught=True)["independent"]
     if placed:
         item.pop("planned", None)
@@ -906,6 +971,10 @@ def cmd_record(args) -> None:
         item["srs"] = new_srs(on)
     elif kind == "retrieval" and item.get("srs"):
         reschedule(item["srs"], args.grade, on)
+        if is_pass(evidence) and id_in_maintenance(ws, state, args.id):
+            days = maintenance_interval(ws)
+            push_to_maintenance(item, on, days)
+            maintained = True
     save(ws, state)
     tag = f", graded by {graded_by}" + (f" (overridden: {override})" if overridden else "")
     journal(ws, "record", args.id, f"{kind}/{args.grade}, {hints} hint(s){tag}. {note}"
@@ -914,6 +983,9 @@ def cmd_record(args) -> None:
     change = f"{before} -> {g['level']}" if before != g["level"] else g["level"]
     after = f"next review {item['srs']['due']}" if item.get("srs") else "still planned, evidence kept"
     print(f"recorded {kind}/{args.grade} ({hints} hint(s)) for '{args.id}': {change}, {after}")
+    if maintained:
+        print(f"  maintenance: every target of '{args.id}' is graduated, so it is reviewed at most every "
+              f"{maintenance_interval(ws)} days")
     if placed:
         print(f"  placed out: the learner already had '{args.id}' and it is no longer planned. "
               f"No lesson was built, so it still needs retrieval prompts: learnloop prompt {args.id} --q .. --a ..")
@@ -1168,6 +1240,9 @@ def cmd_config(args) -> None:
         cap = review_cap(ws)
         default = " (default)" if "review_cap" not in cfg else ""
         print(f"review cap: {cap if cap else 'none'}{default}")
+        days = maintenance_interval(ws)
+        default = " (default)" if "maintenance_interval" not in cfg else ""
+        print(f"maintenance interval: {days} days{default}")
         return
     if args.ccmd == "review-cap":
         try:
@@ -1180,6 +1255,18 @@ def cmd_config(args) -> None:
         save_config(ws, cfg)
         journal(ws, "config", "", f"review cap set: {cap if cap else 'none'}")
         print(f"review cap set: {cap}" if cap else "review cap set: none (due shows everything)")
+        return
+    if args.ccmd == "maintenance-interval":
+        try:
+            days = int(args.n)
+        except ValueError:
+            days = 0
+        if days < 1:
+            raise Fail("maintenance-interval must be an integer of 1 or more (days)")
+        cfg["maintenance_interval"] = days
+        save_config(ws, cfg)
+        journal(ws, "config", "", f"maintenance interval set: {days} days")
+        print(f"maintenance interval set: {days} days")
         return
     if args.clear:
         if args.grader_argv:
@@ -1216,6 +1303,7 @@ def cmd_status(args) -> None:
     ws = find_workspace(Path.cwd())
     state = load(ws)
     required = grader_required(ws)
+    maint = in_maintenance(state, load_targets(ws))
     rows = []
     for i, it in sorted(state["items"].items()):
         g = gates(it, required)
@@ -1226,6 +1314,8 @@ def cmd_status(args) -> None:
                      "due": it["srs"]["due"] if it.get("srs") else None, "needs": g["needs"]})
         if is_prepared(it):
             rows[-1]["lesson_prepared"] = True
+        if i in maint:
+            rows[-1]["maintenance"] = True
     if args.json:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return
@@ -1241,6 +1331,7 @@ def cmd_status(args) -> None:
         flags = f"{mark(r['independent'])} {mark(r['transfer'])} {mark(r['retention'])}"
         decay = "  DECAYED" if r["decayed"] else ""
         prep = f"  ({r['level']}, lesson prepared)" if r.get("lesson_prepared") else ""
+        prep += "  (maintenance)" if r.get("maintenance") else ""
         print(f"{r['id'].ljust(width)}  {r['level'].ljust(11)}  {flags}  "
               f"{str(r['misconceptions']).ljust(4)}  {r['due'] or '-'}{decay}{prep}")
     print("\n" + progress_line([r["level"] for r in rows]))
@@ -1256,6 +1347,29 @@ def failed_evidence(item: dict) -> list:
 def repair_hint(state: dict, item_id: str) -> str:
     """Points a repair line at `learnloop repair` when the item has failed evidence to work from."""
     return f"; run: learnloop repair {item_id}" if failed_evidence(state["items"][item_id]) else ""
+
+
+def assess_line(r: dict) -> str:
+    fail = f"; last attempt failed: learnloop repair {r['id']}" if r["last_failed"] else ""
+    return f"- {r['id']}: {r['title']} ({r['level']}); needs {r['needs']}{fail}"
+
+
+def close_stale_attempts(ws: Path, state: dict, on: dt.date) -> list:
+    """Close open attempts that were started before `on` and never got an answer. No evidence is
+    recorded. Saves the state and journals each one; returns one message per closed attempt."""
+    msgs = []
+    for i, it in sorted(state["items"].items()):
+        a = it.get("attempt")
+        if not a or a.get("answer") or not a.get("started") or a["started"] >= on.isoformat():
+            continue
+        it.pop("attempt")
+        hints = len(a["hints"])
+        save(ws, state)
+        journal(ws, "note", i, f"abandoned unanswered attempt on '{i}' from {a['started']} "
+                f"({a['kind'] or 'kind not set'}): {a['task'][:80]}"
+                + (f" [{hints} hint(s) were logged]" if hints else ""))
+        msgs.append(f"closed an unanswered attempt on '{i}' from {a['started']}; ask again if it still matters")
+    return msgs
 
 
 def cmd_repair(args) -> None:
@@ -1323,6 +1437,9 @@ def cmd_next(args) -> None:
     ws = find_workspace(Path.cwd())
     state = load(ws)
     data = next_data(state, grader_required(ws))
+    cache = {}
+    for r in data["ready"]:
+        r["sources"] = linked_sources(ws, state["items"][r["id"]], cache)
     if args.json:
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return
@@ -1330,6 +1447,10 @@ def cmd_next(args) -> None:
     if data["repair"]:
         out.append("## Repair first")
         out += [f"- {r['id']}: {r['title']} ({r['why']}){repair_hint(state, r['id'])}" for r in data["repair"]]
+        out.append("")
+    if data["assess"]:
+        out.append("## Assess")
+        out += [assess_line(r) for r in data["assess"]]
         out.append("")
     if data["empty"]:
         out.append("The map is empty: nothing is planned. Propose one from the mission with `learnloop plan`.")
@@ -1339,7 +1460,7 @@ def cmd_next(args) -> None:
     for r in data["ready"]:
         why = f" - {r['why']}" if r["why"] else ""
         mark = " [planned, lesson prepared]" if r.get("prepared") else ""
-        out.append(f"- {r['id']}: {r['title']} (unlocks {r['unlocks']}){mark}{why}")
+        out.append(f"- {r['id']}: {r['title']} (unlocks {r['unlocks']}){mark}{why}; {sources_phrase(r['sources'])}")
     if not data["ready"]:
         out.append("none")
     out += ["", "## Blocked"]
@@ -1429,7 +1550,9 @@ def cmd_resume(args) -> None:
     on = today()
     items = state["items"]
     required = grader_required(ws)
-    out = [f"Stage: {stage_data(ws, state)['stage']}", f"# learnloop resume ({on})", f"workspace: {ws}", ""]
+    closed = close_stale_attempts(ws, state, on)
+    out = [f"Stage: {stage_data(ws, state)['stage']}"] + closed
+    out += [f"# learnloop resume ({on})", f"workspace: {ws}", ""]
 
     mission = mission_summary(ws)
     out += ["## Mission", mission or "MISSION.md is missing or empty. Interview the learner before teaching.", ""]
@@ -1452,7 +1575,7 @@ def cmd_resume(args) -> None:
             if a.get("rubric"):
                 out.append("    rubric: fixed at start")
             if a.get("answer"):
-                out.append(f"    answer submitted: yes ({len(a['answer'])} characters)")
+                out.append(f"    answer submitted: yes ({len(a['answer'])} characters), opened {a['started']}")
             else:
                 out.append("    answer submitted: no")
             gr = a.get("grading")
@@ -1490,13 +1613,16 @@ def cmd_resume(args) -> None:
     if nxt["repair"]:
         out.append("Repair first:")
         out += [f"- {r['id']}: {r['title']} ({r['why']}){repair_hint(state, r['id'])}" for r in nxt["repair"]]
+    if nxt["assess"]:
+        out.append("Needs an independent attempt:")
+        out += [assess_line(r) for r in nxt["assess"]]
     if nxt["ready"]:
         out += [f"- {r['id']}: {r['title']}" + (" [planned, lesson prepared]" if r.get("prepared") else "")
                 + (f" - {r['why']}" if r["why"] else "") for r in nxt["ready"][:3]]
     elif nxt["empty"]:
-        if not nxt["repair"]:
+        if not nxt["repair"] and not nxt["assess"]:
             out.append("The map is empty. Propose one from the mission with `learnloop plan`.")
-    else:
+    elif not nxt["repair"] and not nxt["assess"]:
         out.append("Nothing planned is ready: the rest is blocked or assumed. See `learnloop next`.")
     out.append("")
 
@@ -1676,10 +1802,12 @@ def target_standing(state: dict, tid: str, target: dict, grader_req: bool) -> di
         status = "open"
     return {"id": tid, "title": target["title"], "level": level, "status": status,
             "graduated": graduated, "met": sum(r["met"] for r in rows), "total": len(rows),
-            "items": rows, "capstone": cap, "slipped": slipped, "missing": [] if status != "open" else missing}
+            "items": rows, "capstone": cap, "slipped": slipped, "forced": target.get("forced"), "missing": [] if status != "open" else missing}
 
 
 def status_label(st: dict) -> str:
+    if st["status"] == "graduated" and st.get("forced"):
+        return "graduated by the learner's decision" + (f", {len(st['slipped'])} item(s) not met" if st["slipped"] else "")
     if st["status"] == "graduated" and st["slipped"]:
         return f"graduated, {len(st['slipped'])} item(s) slipped since"
     return st["status"]
@@ -1876,19 +2004,47 @@ def cmd_graduate(args) -> int:
             if st["slipped"]:
                 print(f"{len(st['slipped'])} item(s) slipped since: {', '.join(st['slipped'])}")
             return 0
+        forced = None
         if st["status"] == "open":
-            print(f"'{args.id}' is not ready to graduate. Missing:")
-            for m in st["missing"]:
-                print(f"- {m}")
-            return 1
+            reason = (args.force or "").strip()
+            if not reason:
+                print(f"'{args.id}' is not ready to graduate. Missing:")
+                for m in st["missing"]:
+                    print(f"- {m}")
+                print(f"The learner may graduate it anyway: learnloop graduate {args.id} --force \"<their reason>\"")
+                return 1
+            forced = {"reason": reason, "missing": list(st["missing"])}
+            target["forced"] = forced
         on = today()
         target["graduated"] = on.isoformat()
         (ws / GRADUATIONS_DIR).mkdir(exist_ok=True)
-        (ws / rel).write_text(graduation_report(state, args.id, target, on, required))
+        report = graduation_report(state, args.id, target, on, required)
+        if forced:
+            report += ("\n## Graduated by the learner's decision\n\n"
+                       f"Reason: {forced['reason']}\n\nNot met at graduation:\n"
+                       + "".join(f"- {m}\n" for m in forced["missing"]))
+        (ws / rel).write_text(report)
         save_targets(ws, targets)
-        journal(ws, "graduate", args.id, target["title"])
-        print(f"graduated '{args.id}' on {on.isoformat()}")
+        days = maintenance_interval(ws)
+        entered = in_maintenance(state, targets) & {*target.get("items", []), *([target["capstone"]]
+                                                                              if target.get("capstone") else [])}
+        pushed = []
+        for i in sorted(entered):
+            it = state["items"][i]
+            if (is_planned(it) or not it.get("srs") or gates(it, required)["decayed"]
+                    or not any(e["kind"] == "retrieval" and is_pass(e) for e in it["evidence"])):
+                continue
+            if push_to_maintenance(it, on, days):
+                pushed.append(i)
+        if pushed:
+            save(ws, state)
+        journal(ws, "graduate", args.id, (f"FORCED ({forced['reason']}): " if forced else "") + target["title"]
+                + (f" (pushed {len(pushed)} item(s) to the {days}-day maintenance interval)" if pushed else ""))
+        print(f"graduated '{args.id}' on {on.isoformat()}"
+              + (f", forced with {len(forced['missing'])} condition(s) not met" if forced else ""))
         print(f"report: {rel}")
+        print(f"maintenance: {len(pushed)} item(s) pushed out to {days} days"
+              + (f" ({', '.join(pushed)})" if pushed else ""))
         return 0
     rows = [target_standing(state, tid, t, required) for tid, t in sorted(targets.items())]
     done = sum(r["status"] == "graduated" for r in rows)
@@ -1968,6 +2124,11 @@ def stage_data(ws: Path, state: dict) -> dict:
         if not qualifying:
             base["advice"].append("no source has a qualifying tier: ingest one and set it with "
                                   "`learnloop source tier <slug> <tier> --reason \"..\"`")
+        if source_files(ws):
+            bare = coverage_data(ws, state)["without_qualifying_source"]
+            if bare:
+                base["advice"].append(f"{len(bare)} item(s) have no qualifying source linked "
+                                      "(learnloop source coverage)")
         return base
     due = [i for i, _ in due_items(state, on)]
     decayed = [i for i, it in sorted(state["items"].items()) if gates(it, required)["decayed"]]
@@ -1976,17 +2137,20 @@ def stage_data(ws: Path, state: dict) -> dict:
     if review:
         base["stage"] = "review"
         base["reasons"].append(f"{len(review)} item(s) due or decayed: {', '.join(review)}")
-    elif nxt["repair"] or nxt["ready"]:
-        base["stage"] = "continue"
-        names = [r["id"] for r in nxt["repair"]] + [r["id"] for r in nxt["ready"]]
-        base["reasons"].append(f"nothing is due; {len(names)} item(s) ready or in repair: {', '.join(names)}")
-    elif ready:
-        base["stage"] = "graduate"
-        base["reasons"].append(f"nothing is due or ready to teach; {len(ready)} target(s) ready to graduate")
     elif targets and all(target_standing(state, t, v, required)["status"] == "graduated"
                          for t, v in targets.items()):
         base["stage"] = "maintain"
         base["reasons"].append(f"all {len(targets)} target(s) graduated; keep reviewing what is due")
+    elif nxt["repair"] or nxt["assess"] or nxt["ready"]:
+        base["stage"] = "continue"
+        parts = [f"{len(rows)} item(s) {what}: {', '.join(r['id'] for r in rows)}"
+                 for rows, what in ((nxt["repair"], "in repair"),
+                                    (nxt["assess"], "need an independent attempt"),
+                                    (nxt["ready"], "ready")) if rows]
+        base["reasons"].append("nothing is due; " + "; ".join(parts))
+    elif ready:
+        base["stage"] = "graduate"
+        base["reasons"].append(f"nothing is due or ready to teach; {len(ready)} target(s) ready to graduate")
     else:
         base["stage"] = "continue"
         base["reasons"].append("nothing is due, ready or in repair: the rest of the map is blocked or assumed. "
@@ -2222,8 +2386,89 @@ def source_files(ws: Path) -> list:
     return sorted(p for p in (ws / "sources").glob("*.md") if p.name != "INDEX.md")
 
 
+def check_source_slugs(ws: Path, slugs: list) -> list:
+    """The slugs without duplicates, or Fail if one is not an ingested source."""
+    known = [p.stem for p in source_files(ws)]
+    for slug in slugs:
+        if slug not in known:
+            raise Fail(f"unknown source '{slug}' (known: {', '.join(known) or 'none'})")
+    return list(dict.fromkeys(slugs))
+
+
+def linked_sources(ws: Path, item: dict, cache: dict) -> list:
+    """[{slug, tier}] for the sources linked to an item; the tier is `missing` when the file is gone."""
+    out = []
+    for slug in item.get("sources") or []:
+        src = load_source(ws, slug, cache)
+        out.append({"slug": slug, "tier": src["tier"] if src else "missing"})
+    return out
+
+
+def sources_phrase(linked: list) -> str:
+    return ("sources: " + ", ".join(f"{r['slug']} ({r['tier']})" for r in linked)) if linked else "sources: none linked"
+
+
+def lesson_gap_recorded(ws: Path, item: dict) -> bool:
+    """True when the item's registered or prepared lesson is authored and states why no source covers it."""
+    for rel in dict.fromkeys([item.get("lesson"), (item.get("prepared") or {}).get("lesson")]):
+        path = ws / rel if rel else None
+        if path and path.is_file():
+            page = _parse(path.read_text(errors="replace"))
+            if lesson_mode_of(page) == "authored" and (page.attrs.get("data-gap") or "").strip():
+                return True
+    return False
+
+
+def coverage_data(ws: Path, state: dict) -> dict:
+    cache, rows, bare = {}, [], []
+    for i, it in sorted(state["items"].items()):
+        linked = linked_sources(ws, it, cache)
+        rows.append({"id": i, "title": it["title"], "sources": linked})
+        if not any(r["tier"] in QUALIFYING_TIERS for r in linked):
+            bare.append({"id": i, "status": "gap recorded" if lesson_gap_recorded(ws, it) else "uncovered"})
+    return {"items": rows, "without_qualifying_source": bare}
+
+
 def cmd_source(args) -> None:
     ws = find_workspace(Path.cwd())
+    if args.scmd == "coverage":
+        data = coverage_data(ws, load(ws))
+        if args.json:
+            print(json.dumps(data, indent=2, ensure_ascii=False))
+            return
+        if not data["items"]:
+            print("no items yet")
+            return
+        width = max(len(r["id"]) for r in data["items"])
+        for r in data["items"]:
+            print(f"{r['id'].ljust(width)}  {sources_phrase(r['sources'])}")
+        print("\n## No qualifying source linked")
+        for r in data["without_qualifying_source"]:
+            print(f"- {r['id']}: {r['status']}")
+        if not data["without_qualifying_source"]:
+            print("none")
+        return
+    if args.scmd in ("link", "unlink"):
+        state = load(ws)
+        ids = list(dict.fromkeys(split_ids(args.items)))
+        if not ids:
+            raise Fail("--items needs at least one item id")
+        for i in ids:
+            item = get_item(state, i)
+            if args.scmd == "unlink" and args.slug not in (item.get("sources") or []):
+                raise Fail(f"'{args.slug}' is not linked to '{i}' "
+                           f"(it links: {', '.join(item.get('sources') or []) or 'no sources'})")
+        if args.scmd == "link":
+            check_source_slugs(ws, [args.slug])
+        for i in ids:
+            item = state["items"][i]
+            have = list(item.get("sources") or [])
+            item["sources"] = (list(dict.fromkeys([*have, args.slug])) if args.scmd == "link"
+                               else [x for x in have if x != args.slug])
+        save(ws, state)
+        journal(ws, "source", args.slug, f"{args.scmd} {','.join(ids)}")
+        print(f"source '{args.slug}' {args.scmd}ed {'to' if args.scmd == 'link' else 'from'} {', '.join(ids)}")
+        return
     if args.scmd == "list":
         rows = []
         for p in source_files(ws):
@@ -3150,8 +3395,12 @@ def stats_data(state: dict, required: bool, on: dt.date) -> dict:
             tried += 1
             kept += is_pass(first) and first["hints"] == 0
 
-    def first_attempt_rate(kind: str, mode=None) -> dict:
-        pool = [it for it in items.values() if mode is None or item_mode(it) == mode]
+    taught = {i: it for i, it in items.items() if not it.get("placed")}
+    placed_out = sorted(i for i, it in items.items() if it.get("placed"))
+
+    def first_attempt_rate(kind: str, mode=None, pool_items=None) -> dict:
+        pool = [it for it in (items if pool_items is None else pool_items).values()
+                if mode is None or item_mode(it) == mode]
         firsts = [e for e in (first_of_kind(it, kind) for it in pool) if e]
         return rate(sum(is_pass(e) and e["hints"] <= MAX_HINTS_INDEPENDENT for e in firsts), len(firsts))
 
@@ -3168,9 +3417,11 @@ def stats_data(state: dict, required: bool, on: dt.date) -> dict:
         "date": on.isoformat(),
         "delayed_retention": rate(kept, tried),
         "transfer_pass": first_attempt_rate("transfer"),
-        "independent_first_attempt": first_attempt_rate("independent"),
-        "independent_first_attempt_by_mode": {m: first_attempt_rate("independent", m)
+        "independent_first_attempt": first_attempt_rate("independent", pool_items=taught),
+        "independent_first_attempt_by_mode": {m: first_attempt_rate("independent", m, taught)
                                               for m in (*LESSON_MODES, "unknown")},
+        "taught_items": len(taught),
+        "placed_out": {"count": len(placed_out), "items": placed_out},
         "mean_hints": {"hints": hints, "attempts": len(assessed),
                        "mean": round(hints / len(assessed), 2) if assessed else None},
         "days_taught_to_independent": {"items": len(days), "median": median(days) if days else None},
@@ -3195,8 +3446,9 @@ def cmd_stats(args) -> None:
     rows = [
         ("Delayed retention rate", fmt_rate(data["delayed_retention"])),
         ("Transfer pass rate", fmt_rate(data["transfer_pass"])),
-        ("Independent first-attempt pass rate", fmt_rate(data["independent_first_attempt"])),
+        ("Independent first-attempt pass rate (taught items)", fmt_rate(data["independent_first_attempt"])),
         *((f"  by lesson mode: {m}", fmt_rate(r)) for m, r in data["independent_first_attempt_by_mode"].items()),
+        ("Items placed out (not in the rate above)", str(data["placed_out"]["count"])),
         ("Mean hints per assessed attempt",
          "n/a" if hints["mean"] is None else f"{hints['mean']:.2f} ({hints['hints']} hints / {hints['attempts']} attempts)"),
         ("Days from taught to independent (median)",
@@ -3226,6 +3478,196 @@ def cmd_stats(args) -> None:
         print("\n" + NO_GRADER_NOTICE)
 
 
+# ---------------------------------------------------------------------- retro
+
+def lesson_paths(item: dict) -> list:
+    """The registered and the prepared lesson of an item, without duplicates."""
+    return [p for p in dict.fromkeys([item.get("lesson"), (item.get("prepared") or {}).get("lesson")]) if p]
+
+
+def retro_map(state: dict, entries: list) -> dict:
+    items = state["items"]
+    first_lesson = min((e["date"] for e in entries if e["event"] == "add"), default=None)
+    entered = {}
+    for e in entries:
+        if e["event"] in ("plan", "add") and e["item"] in items:
+            entered.setdefault(e["item"], e["date"])
+    if first_lesson is None:
+        first_lesson = min((it["created"] for it in items.values() if not is_planned(it) and not it.get("placed")),
+                           default=None)
+    late = sorted(i for i, it in items.items()
+                  if first_lesson and entered.get(i, it["created"]) > first_lesson)
+    return {
+        "total": len(items),
+        "taught": sorted(i for i, it in items.items() if not is_planned(it) and not it.get("placed")),
+        "placed_out": sorted(i for i, it in items.items() if it.get("placed")),
+        "assumed": sorted(i for i, it in items.items() if is_planned(it) and it.get("assumed")),
+        "never_touched": sorted(i for i, it in items.items() if is_planned(it) and not it["evidence"]
+                                and not it.get("assumed") and not is_prepared(it)),
+        "first_lesson": first_lesson,
+        "added_after_first_lesson": late,
+    }
+
+
+def retro_placement(state: dict) -> dict:
+    items = state["items"]
+    failed, easy = [], []
+    for i, it in sorted(items.items()):
+        if it.get("placed"):
+            if any(e["kind"] == "retrieval" and not is_pass(e) and e["date"] >= it["placed"] for e in it["evidence"]):
+                failed.append(i)
+        elif not is_planned(it):
+            first = first_of_kind(it, "independent")
+            if first and is_pass(first) and first["hints"] == 0:
+                easy.append(i)
+    return {"placed_out_then_failed": failed, "could_have_been_placed_out": easy}
+
+
+def retro_sources(ws: Path, state: dict) -> dict:
+    uses, modes = {}, {"guide": 0, "authored": 0}
+    paths = list(dict.fromkeys(p for it in state["items"].values() for p in lesson_paths(it)))
+    for rel in paths:
+        path = ws / rel
+        if not path.is_file():
+            continue
+        raw = path.read_text(errors="replace")
+        page = _parse(raw)
+        slugs = {m.group(1) for m in SOURCE_REF_RE.finditer(html.unescape(raw))}
+        slugs |= {x.strip() for x in (page.attrs.get("data-source") or "").split(",") if x.strip()}
+        for slug in slugs:
+            uses[slug] = uses.get(slug, 0) + 1
+        mode = lesson_mode_of(page)
+        if mode in modes:
+            modes[mode] += 1
+    cache = {}
+    rows = []
+    for p in source_files(ws):
+        src = load_source(ws, p.stem, cache)
+        rows.append({"slug": p.stem, "tier": src["tier"], "lessons": uses.get(p.stem, 0)})
+    return {"sources": rows, "unreferenced": [r["slug"] for r in rows if not r["lessons"]],
+            "lessons": {"guide": modes["guide"], "authored": modes["authored"]}}
+
+
+def retro_assessment(state: dict, entries: list) -> dict:
+    ev = [(i, e) for i, it in sorted(state["items"].items()) for e in it["evidence"]]
+    hints = sum(e["hints"] for _, e in ev)
+    verdicts = [e["verdict"] for _, e in ev if e.get("verdict")]
+    return {"attempts": len(ev), "hints": hints, "mean_hints": round(hints / len(ev), 2) if ev else None,
+            "verdict_pass": verdicts.count("pass"), "verdict_fail": verdicts.count("fail"),
+            "overrides": {"count": sum(1 for _, e in ev if e.get("override")),
+                          "items": sorted({i for i, e in ev if e.get("override")})},
+            "resubmissions": sum(1 for e in entries if e["event"] == "hint" and e["text"] == RESUBMIT_NOTE)}
+
+
+def retro_review(state: dict, required: bool) -> dict:
+    var = variation_data({i: it for i, it in state["items"].items() if not is_planned(it)})
+    decayed = []
+    for i, it in sorted(state["items"].items()):
+        if is_planned(it):
+            continue
+        on = independent_pass_date(it, required)
+        if not on:
+            continue
+        floor = (dt.date.fromisoformat(on) + dt.timedelta(days=RETENTION_DAYS)).isoformat()
+        reviews = sorted((e for e in it["evidence"] if e["kind"] == "retrieval"), key=lambda e: e["date"])
+        fail = next((n for n, e in enumerate(reviews) if e["date"] >= floor and not is_pass(e)), None)
+        if fail is None:
+            continue
+        back = next((n for n, e in enumerate(reviews[fail + 1:], 1) if is_pass(e)), None)
+        decayed.append({"id": i, "reviews_to_recover": back})
+    return {"reviews": sum(1 for it in state["items"].values() for e in it["evidence"] if e["kind"] == "retrieval"),
+            "stored": var["stored"], "variant": var["variant"], "decayed": decayed}
+
+
+def retro_targets(ws: Path, state: dict, entries: list) -> list:
+    required = grader_required(ws)
+    start = min((e["date"] for e in entries), default=None)
+    rows = []
+    for tid, t in sorted(load_targets(ws).items()):
+        st = target_standing(state, tid, t, required)
+        days = (dt.date.fromisoformat(t["graduated"]) - dt.date.fromisoformat(start)).days \
+            if t.get("graduated") and start else None
+        rows.append({"id": tid, "status": status_label(st), "graduated": t.get("graduated"),
+                     "days_from_start": days})
+    return rows
+
+
+def retro_data(ws: Path, state: dict) -> dict:
+    entries = read_journal(ws)
+    return {"date": today().isoformat(), "workspace_start": min((e["date"] for e in entries), default=None),
+            "map": retro_map(state, entries), "placement": retro_placement(state),
+            "sources": retro_sources(ws, state), "assessment": retro_assessment(state, entries),
+            "review": retro_review(state, grader_required(ws)), "targets": retro_targets(ws, state, entries)}
+
+
+def retro_text(d: dict) -> str:
+    ids = lambda xs: ", ".join(xs) if xs else "none"  # noqa: E731
+    out = [f"# Retrospective ({d['date']})", ""]
+    m = d["map"]
+    out.append("## Map")
+    if not m["total"]:
+        out.append("none")
+    else:
+        out += [f"items: {m['total']}; taught {len(m['taught'])}, placed out {len(m['placed_out'])}, "
+                f"assumed {len(m['assumed'])}",
+                f"never touched: {ids(m['never_touched'])}",
+                f"added after the first lesson ({m['first_lesson'] or 'none yet'}): {ids(m['added_after_first_lesson'])}"]
+    pl = d["placement"]
+    out += ["", "## Placement"]
+    if not (pl["placed_out_then_failed"] or pl["could_have_been_placed_out"] or m["placed_out"]):
+        out.append("none")
+    else:
+        out += [f"placed out, then failed a retrieval: {ids(pl['placed_out_then_failed'])}",
+                f"could have been placed out (first independent attempt passed with no hints): "
+                f"{ids(pl['could_have_been_placed_out'])}"]
+    sr = d["sources"]
+    out += ["", "## Sources"]
+    if not sr["sources"] and not any(sr["lessons"].values()):
+        out.append("none")
+    else:
+        out += [f"{r['slug']}: {r['tier']}, {r['lessons']} lesson(s)" for r in sr["sources"]]
+        out += [f"referenced by no lesson: {ids(sr['unreferenced'])}",
+                f"lessons: {sr['lessons']['authored']} authored, {sr['lessons']['guide']} guide"]
+    a = d["assessment"]
+    out += ["", "## Assessment"]
+    if not a["attempts"]:
+        out.append("none")
+    else:
+        out += [f"attempts: {a['attempts']}; mean hints per attempt {a['mean_hints']:.2f}",
+                f"grader verdicts: {a['verdict_pass']} pass, {a['verdict_fail']} fail",
+                f"overrides: {a['overrides']['count']} ({ids(a['overrides']['items'])})",
+                f"resubmissions after a fail: {a['resubmissions']}"]
+    r = d["review"]
+    out += ["", "## Review"]
+    if not r["reviews"]:
+        out.append("none")
+    else:
+        out += [f"pass rate, stored prompts: {fmt_rate(r['stored'])}; variants: {fmt_rate(r['variant'])}"]
+        if r["decayed"]:
+            out.append("decayed: " + ", ".join(
+                f"{x['id']} ({x['reviews_to_recover']} review(s) to recover)" if x["reviews_to_recover"]
+                else f"{x['id']} (not recovered)" for x in r["decayed"]))
+        else:
+            out.append("decayed: none")
+    out += ["", "## Targets"]
+    for t in d["targets"]:
+        out.append(f"{t['id']}: {t['status']}" + (f", graduated {t['graduated']}, {t['days_from_start']} day(s) after "
+                                                  f"the workspace started" if t["graduated"] else ""))
+    if not d["targets"]:
+        out.append("none")
+    return "\n".join(out) + "\n"
+
+
+def cmd_retro(args) -> None:
+    ws = find_workspace(Path.cwd())
+    data = retro_data(ws, load(ws))
+    text = retro_text(data)
+    print(json.dumps(data, indent=2, ensure_ascii=False) if args.json else text.rstrip("\n"))
+    if args.write:
+        (ws / "RETRO.md").write_text(text)
+        print("wrote RETRO.md", file=sys.stderr if args.json else sys.stdout)
+
+
 # ----------------------------------------------------------------------- main
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3241,6 +3683,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--title", help="required unless the item is already planned")
     s.add_argument("--requires", help="comma-separated ids of prerequisite items")
     s.add_argument("--why", help="how this item serves the mission")
+    s.add_argument("--sources", help="comma-separated slugs of the sources that cover this item")
     s.add_argument("--lesson", help="workspace-relative path of the lesson file")
     s.add_argument("--q", action="append", default=[], help="retrieval question (repeatable)")
     s.add_argument("--a", action="append", default=[], help="its answer (repeatable)")
@@ -3258,6 +3701,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--title", required=True)
     s.add_argument("--requires", help="comma-separated ids of prerequisite items")
     s.add_argument("--why", help="how this item serves the mission")
+    s.add_argument("--sources", help="comma-separated slugs of the sources that cover this item")
     s.set_defaults(fn=cmd_plan)
 
     s = sub.add_parser("requires", help="show or edit the prerequisites of an item")
@@ -3348,12 +3792,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--by", help="with --verdict-json: who graded it")
     s.set_defaults(fn=cmd_grade)
 
-    s = sub.add_parser("config", help="workspace settings (the grader command, the daily review cap)")
+    s = sub.add_parser("config", help="workspace settings (the grader command, the daily review cap, the maintenance interval)")
     cs = s.add_subparsers(dest="ccmd", required=True)
     c = cs.add_parser("grader", help="set the grader command: config grader -- <argv...>")
     c.add_argument("--clear", action="store_true", help="remove the grader")
     c.set_defaults(grader_argv=[])
     c = cs.add_parser("review-cap", help="most items `due` presents per day (0 means no cap, default 20)")
+    c.add_argument("n")
+    c = cs.add_parser("maintenance-interval", help="days between reviews of graduated items (default 30)")
     c.add_argument("n")
     cs.add_parser("show", help="print state/config.json")
     s.set_defaults(fn=cmd_config)
@@ -3388,6 +3834,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_stats)
 
+    s = sub.add_parser("retro", help="read-only report on how the workspace went")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--write", action="store_true", help="also save the report as RETRO.md")
+    s.set_defaults(fn=cmd_retro)
+
     s = sub.add_parser("ingest", help="extract a URL, PDF, HTML, text or subtitle file into sources/")
     s.add_argument("origin")
     s.add_argument("--title")
@@ -3396,13 +3847,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reason", help="why the source earns its tier (required for a qualifying tier)")
     s.set_defaults(fn=cmd_ingest)
 
-    s = sub.add_parser("source", help="judge and list ingested sources")
+    s = sub.add_parser("source", help="judge, list and link ingested sources")
     ss = s.add_subparsers(dest="scmd", required=True)
     c = ss.add_parser("tier", help="set a source's tier: official, canonical, practitioner or unvetted")
     c.add_argument("slug")
     c.add_argument("tier", help=f"one of: {', '.join(TIERS)}")
     c.add_argument("--reason", help="why it earns this tier (required unless unvetted)")
     c = ss.add_parser("list", help="slug, title, tier, words and origin of every source")
+    c.add_argument("--json", action="store_true")
+    c = ss.add_parser("link", help="record that a source covers items")
+    c.add_argument("slug")
+    c.add_argument("--items", required=True, help="comma-separated item ids")
+    c = ss.add_parser("unlink", help="remove a source from items")
+    c.add_argument("slug")
+    c.add_argument("--items", required=True, help="comma-separated item ids")
+    c = ss.add_parser("coverage", help="every item with its linked sources, and the items with no qualifying one")
     c.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_source)
 
@@ -3432,6 +3891,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("graduate", help="report on every target, or graduate one that is ready")
     s.add_argument("id", nargs="?")
     s.add_argument("--json", action="store_true", help="the report as JSON")
+    s.add_argument("--force", metavar="REASON",
+                   help="graduate a target that is not ready, on the learner's decision; the reason is recorded")
     s.set_defaults(fn=cmd_graduate)
 
     s = sub.add_parser("context", help="facts the learner stated about themselves or their environment")

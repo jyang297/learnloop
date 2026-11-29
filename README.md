@@ -54,14 +54,18 @@ learnloop stage      # cold-start, review, continue, graduate or maintain, and w
 learnloop due        # what to review today: one prompt per item, capped per day (--all, --no-cap)
 learnloop repair <id>   # after a failed review: the failed prompt, the cited source paragraphs, the repair steps
 learnloop config review-cap 20  # most items `due` presents per day (0 means no cap)
+learnloop config maintenance-interval 30  # least days between reviews of graduated items
 learnloop status     # level and next review per item, plus a progress line
-learnloop next       # what to teach next: repair, ready, blocked
+learnloop next       # what to teach next: repair, assess, ready, blocked
 learnloop map        # the competency map in prerequisite order (--mermaid for a graph)
 learnloop lint       # check lessons (--verify: does each cited paragraph support its claim?)
 learnloop source list  # ingested sources with their tiers (source tier <slug> <tier> --reason "..")
+learnloop source link <slug> --items a,b  # which items a source covers (also unlink; plan and add take --sources)
+learnloop source coverage  # every item with its sources, then the items with no qualifying source
 learnloop stats      # retention, transfer, hints, items needing attention
 learnloop target list   # graduation targets with status and counts (target add, link, show, remove)
 learnloop graduate      # report on every target; `graduate <id>` graduates a ready one
+learnloop retro         # how the workspace went (--write saves RETRO.md)
 learnloop context list  # facts the learner stated (context add "<fact>", context remove <n>)
 learnloop placement skip --reason ".."  # record that placement is not being run
 ```
@@ -158,6 +162,9 @@ tests/                          python3 -m unittest discover -s tests
 - A cold attempt on a planned item is placement. It leaves the map only when the result would be `independent` under the usual hint and grader rules; a failed attempt keeps its evidence and does not count against the item.
 - `assume` is only for planned items. An assumed item is never reported as mastered.
 - A target links items, a required level (`independent` or `mastered`) and an optional capstone item. It is `open` until every linked item meets the level, none is `DECAYED` and the capstone is `independent` or `mastered`; then `ready`; `graduate <id>` makes it `graduated` and writes `graduations/<id>.md`. A graduated target never reverts: items that fall below the level are reported as slipped.
+- Items in maintenance (linked to at least one target, every target graduated) wait at least `maintenance-interval` days (default 30) after a passing review. `graduate <id>` pushes the items that have passed a retrieval out to that interval at once, except decayed ones. `due` lists them after the other items and marks them `(maintenance)`.
+- `retro` is a read-only report on the map, placement, sources, assessment, review and targets. `--write` saves it as `RETRO.md`.
+- An item records the sources that cover it (`sources` on the item). `source coverage` lists the items with no linked source of a qualifying tier, and `next` shows each ready item's sources.
 - `prepare` stores a lesson and prompts on a planned item without changing its level. `add` uses them when no `--lesson` or `--q` is given and then removes them.
 - Every `section.example` in a lesson declares `data-scenario`. `learner` needs `data-context` ids that exist in `state/context.json`, `source` needs a `sources/<slug>.md ¶N` reference, and `hypothetical` must not say "your", "you're" or "you are" (lint checks 25 to 28).
 - `learnloop stage` derives `cold-start` (no `MISSION.md`, no items, or placement not settled), then `review`, `continue`, `graduate` or `maintain`. Placement is settled by any evidence, an assumed or taught item, or `placement skip`.
@@ -169,7 +176,7 @@ tests/                          python3 -m unittest discover -s tests
 
 ## Measuring whether it works
 
-`learnloop stats` (or `--json`) computes these from recorded evidence only. Planned items are left out. A rate prints its numerator and denominator, and `n/a` when the denominator is zero.
+`learnloop stats` (or `--json`) computes these from recorded evidence only. Planned items are left out. The first-attempt rate counts taught items only; items the learner placed out of are reported as a separate count. A rate prints its numerator and denominator, and `n/a` when the denominator is zero.
 
 - **Delayed retention rate.** For each item with an independent pass, take its first `retrieval` attempt dated at least 7 days after that pass. The rate is the share of those attempts that passed with no hints. A later success does not repair an earlier miss. This is the number that matters most.
 - **Transfer pass rate.** Each item's first `transfer` attempt. Share that passed with at most 1 hint.
@@ -185,7 +192,7 @@ Where a grader is configured, a teacher-graded `independent` or `transfer` pass 
 
 ## Surviving compaction
 
-When a harness compacts the conversation, most of them summarise away the skill instructions the agent loaded. `learnloop resume` restores the mission, the hard rules, any attempt in progress with its hints, what is due and what to teach next, from files alone. Each workspace's `AGENTS.md` tells the agent to run it. To make that automatic, [adapters/](adapters/README.md) has a hook for Claude Code, Codex CLI, pi and opencode that injects the briefing at session start and after every compaction. Only the pi adapter has been run live; the table in that README says exactly what is verified for each.
+When a harness compacts the conversation, most of them summarise away the skill instructions the agent loaded. `learnloop resume` restores the mission, the hard rules, any attempt in progress with its hints (an unanswered attempt from an earlier day is closed instead), what is due and what to teach next, from files alone. Each workspace's `AGENTS.md` tells the agent to run it. To make that automatic, [adapters/](adapters/README.md) has a hook for Claude Code, Codex CLI, pi and opencode that injects the briefing at session start and after every compaction. Only the pi adapter has been run live; the table in that README says exactly what is verified for each.
 
 ## Not built yet
 

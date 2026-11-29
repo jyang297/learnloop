@@ -229,13 +229,15 @@ class SessionTests(Workspace):
         (self.ws / "NOTES.md").write_text("prefers short lessons\n")
         self.add("closures")
         self.add("hoisting")
-        self.run_cli("start", "closures", "--kind", "independent", "--task", "Write a counter factory")
-        self.run_cli("hint", "closures", "--note", "pointed at the lesson example")
-        self.run_cli("log", "stopped at exercise 2 of lesson 0001", "--item", "closures")
+        # started the same day as resume: an unanswered attempt from an earlier day is closed by design
+        self.run_cli("start", "closures", "--kind", "independent", "--task", "Write a counter factory",
+                     day="2026-01-02")
+        self.run_cli("hint", "closures", "--note", "pointed at the lesson example", day="2026-01-02")
+        self.run_cli("log", "stopped at exercise 2 of lesson 0001", "--item", "closures", day="2026-01-02")
         out = self.run_cli("resume", day="2026-01-02").stdout
         self.assertIn("Ship a widget to my team.", out)
         self.assertNotIn("Success looks like", out)
-        self.assertIn("closures (independent, started 2026-01-01): Write a counter factory", out)
+        self.assertIn("closures (independent, started 2026-01-02): Write a counter factory", out)
         self.assertIn("hints given so far: 1", out)
         self.assertIn("1. pointed at the lesson example", out)
         self.assertIn("- hoisting: Closures (due 2026-01-02)", out)
@@ -2222,9 +2224,11 @@ class StatsTests(StatsWorkspace):
         self.assertEqual((self.s["transfer_pass"]["numerator"], self.s["transfer_pass"]["denominator"]), (1, 3))
 
     def test_independent_first_attempt_pass_rate(self):
-        # a, b (one hint) and f pass first time; c failed first. The planned item e is left out.
+        # a and b (one hint) pass first time; c failed first. The planned item e is left out, and f is
+        # left out too: it was placed out, never taught.
         r = self.s["independent_first_attempt"]
-        self.assertEqual((r["numerator"], r["denominator"]), (3, 4))
+        self.assertEqual((r["numerator"], r["denominator"]), (2, 3))
+        self.assertEqual(self.s["placed_out"], {"count": 1, "items": ["f"]})
 
     def test_mean_hints_per_assessed_attempt(self):
         # independent and transfer evidence of non-planned items: 9 attempts, 4 hints (e's hint is ignored)
@@ -2250,7 +2254,7 @@ class StatsTests(StatsWorkspace):
 
     def test_text_output_shows_numerators_and_denominators(self):
         out = self.run_cli("stats", day="2026-03-01").stdout
-        for expected in ("2/3 (67%)", "1/3 (33%)", "3/4 (75%)", "0.44 (4 hints / 9 attempts)",
+        for expected in ("2/3 (67%)", "1/3 (33%)", "(taught items)  2/3 (67%)", "0.44 (4 hints / 9 attempts)",
                          "2 (over 3 item(s))", "2/9 (22%)", "progress: 2 mastered, 2 independent, 1 taught, 1 planned (6 items)"):
             self.assertIn(expected, out)
         self.assertIn("no independent grader is configured", out)
@@ -2356,7 +2360,7 @@ class LeechNextTests(StatsWorkspace):
                   "plan": self.item(planned=True, srs=None)})
         out = self.run_cli("next").stdout
         self.assertLess(out.index("## Repair first"), out.index("## Ready"))
-        repair = out.split("## Repair first")[1].split("## Ready")[0]
+        repair = out.split("## Repair first")[1].split("## Assess")[0]
         self.assertIn("- sticky: T (leech: 3 lapses; split the item or reteach it)", repair)
         self.assertNotIn("fine", repair)
         rows = json.loads(self.run_cli("next", "--json").stdout)["repair"]
@@ -3183,6 +3187,25 @@ class TargetTests(TargetWorkspace):
 
 
 class GraduateTests(TargetWorkspace):
+    def test_force_graduates_an_open_target_and_records_the_reason(self):
+        self.abc()
+        self.target("add", "t", "--title", "T", "--items", "a,b")
+        r = self.run_cli("graduate", "t", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--force", r.stdout)
+        r = self.run_cli("graduate", "t", "--force", "  ", ok=False)
+        self.assertEqual(r.returncode, 1)
+        out = self.run_cli("graduate", "t", "--force", "I do this at work every day").stdout
+        self.assertIn("forced with 2 condition(s) not met", out)
+        report = (self.ws / "graduations" / "t.md").read_text()
+        self.assertIn("Graduated by the learner's decision", report)
+        self.assertIn("I do this at work every day", report)
+        self.assertIn("a is planned", report)
+        self.assertEqual(self.targets()["t"]["status"], "graduated")
+        self.assertIn("graduated by the learner's decision", self.target("list").stdout)
+        events = [json.loads(ln) for ln in (self.ws / "state" / "journal.jsonl").read_text().splitlines()]
+        self.assertTrue(any(e["event"] == "graduate" and e["text"].startswith("FORCED") for e in events))
+
     def ready_site(self):
         self.abc()
         self.target("add", "site", "--title", "Ship the site", "--items", "a,b", "--capstone", "c")
@@ -3452,6 +3475,7 @@ class StageTests(TargetWorkspace):
         self.plan("a")
         self.target("add", "t", "--title", "T", "--items", "a")
         (self.ws / "sources" / "s.md").write_text(SOURCE_FILE.format(trust="reviewed"))
+        self.run_cli("source", "link", "s", "--items", "a")
         self.assertEqual(self.data()["advice"], [])
 
     def test_review_when_something_is_due_or_decayed(self):
@@ -3914,6 +3938,537 @@ class RepairTests(ReviewWorkspace):
         self.assertIn("learnloop repair closures", self.run_cli("next", day="2026-01-09").stdout)
         self.assertIn("learnloop repair closures", self.run_cli("resume", day="2026-01-09").stdout)
 
+
+class MaintenanceWorkspace(TargetWorkspace):
+    """Two linked items taught on 2026-01-01 and reviewed once on 2026-01-02."""
+
+    def teach(self, item, day="2026-01-01", review=True):
+        self.plan(item)
+        self.run_cli("add", item, "--q", f"Q {item}?", "--a", f"A {item}", day=day)
+        self.run_cli("record", item, "--kind", "independent", "--grade", "good", day=day)
+        if review:
+            self.run_cli("record", item, "--kind", "retrieval", "--grade", "good", day="2026-01-02")
+
+    def due_of(self, item):
+        return self.item(item)["srs"]["due"]
+
+    def graduated_pair(self, day="2026-01-03"):
+        self.teach("a")
+        self.teach("b")
+        self.target("add", "t", "--title", "T", "--items", "a,b")
+        return self.run_cli("graduate", "t", day=day)
+
+
+class MaintenanceTests(MaintenanceWorkspace):
+    def test_interval_defaults_to_thirty_and_is_configurable(self):
+        self.assertIn("maintenance interval: 30 days (default)", self.run_cli("config", "show").stdout)
+        self.run_cli("config", "maintenance-interval", "14")
+        out = self.run_cli("config", "show").stdout
+        self.assertIn("maintenance interval: 14 days", out)
+        self.assertNotIn("14 days (default)", out)
+        self.assertEqual(json.loads((self.ws / "state" / "config.json").read_text())["maintenance_interval"], 14)
+
+    def test_interval_must_be_a_positive_integer(self):
+        for bad in ("0", "-3", "x", "2.5"):
+            r = self.run_cli("config", "maintenance-interval", bad, ok=False)
+            self.assertEqual(r.returncode, 1, bad)
+            self.assertIn("integer of 1 or more", r.stderr)
+
+    def test_graduating_pushes_out_items_that_just_entered_maintenance(self):
+        r = self.graduated_pair()
+        self.assertIn("maintenance: 2 item(s) pushed out to 30 days (a, b)", r.stdout)
+        self.assertEqual(self.due_of("a"), "2026-02-02")
+        self.assertEqual(self.due_of("b"), "2026-02-02")
+
+    def test_graduating_skips_never_passed_and_later_dues(self):
+        self.teach("a")
+        self.teach("never", review=False)
+        self.teach("late")
+        state_path = self.ws / "state" / "items.json"
+        state = json.loads(state_path.read_text())
+        state["items"]["late"]["srs"]["due"] = "2026-06-01"
+        state_path.write_text(json.dumps(state))
+        self.target("add", "t", "--title", "T", "--items", "a,never,late")
+        r = self.run_cli("graduate", "t", day="2026-01-12")
+        self.assertIn("1 item(s) pushed out to 30 days (a)", r.stdout)
+        self.assertEqual(self.due_of("late"), "2026-06-01")
+        self.assertEqual(self.due_of("never"), "2026-01-02")
+
+    def test_a_passing_review_in_maintenance_lands_at_least_the_interval_out(self):
+        self.graduated_pair()
+        self.run_cli("record", "a", "--kind", "retrieval", "--grade", "hard", day="2026-02-02")
+        self.assertGreaterEqual(self.due_of("a"), "2026-03-04")
+        r = self.run_cli("record", "b", "--kind", "retrieval", "--grade", "good", day="2026-02-02")
+        self.assertIn("maintenance:", r.stdout)
+        self.assertGreaterEqual(self.due_of("b"), "2026-03-04")
+
+    def test_the_larger_of_sm2_and_maintenance_interval_wins(self):
+        self.graduated_pair()
+        self.run_cli("config", "maintenance-interval", "2")
+        self.run_cli("record", "a", "--kind", "retrieval", "--grade", "easy", day="2026-02-02")
+        item = self.item("a")
+        self.assertGreater(item["srs"]["interval"], 2)
+        self.assertEqual(item["srs"]["due"], (__import__("datetime").date(2026, 2, 2)
+                                              + __import__("datetime").timedelta(days=item["srs"]["interval"])).isoformat())
+
+    def test_a_failed_review_behaves_as_before_and_the_target_shows_a_slip(self):
+        self.graduated_pair()
+        self.run_cli("record", "a", "--kind", "retrieval", "--grade", "again", day="2026-02-02")
+        item = self.item("a")
+        self.assertEqual(item["srs"]["due"], "2026-02-03")
+        self.assertEqual(item["srs"]["lapses"], 1)
+        self.assertEqual(self.targets("2026-02-02")["t"]["slipped"], ["a"])
+
+    def test_an_item_with_an_open_target_is_not_in_maintenance(self):
+        self.teach("a")
+        self.teach("b")
+        self.teach("c")
+        self.target("add", "t", "--title", "T", "--items", "a,b")
+        self.target("add", "u", "--title", "U", "--items", "b,c")
+        self.run_cli("graduate", "t", day="2026-01-03")
+        self.run_cli("record", "b", "--kind", "retrieval", "--grade", "good", day="2026-01-03")
+        self.assertEqual(self.due_of("b"), "2026-01-11")  # u is still open: plain SM-2, 3 days then 8
+        self.assertNotIn("maintenance", self.run_cli("due", day="2026-01-20").stdout.split("- b:")[1].split("\n")[0])
+
+    def test_a_capstone_counts_as_linked(self):
+        self.teach("cap")
+        self.target("add", "t", "--title", "T", "--capstone", "cap")
+        r = self.run_cli("graduate", "t", day="2026-01-03")
+        self.assertIn("1 item(s) pushed out to 30 days (cap)", r.stdout)
+        self.assertTrue(json.loads(self.run_cli("status", "--json", day="2026-01-03").stdout)[0]["maintenance"])
+
+    def test_due_lists_maintenance_after_the_rest_and_marks_it(self):
+        self.graduated_pair()
+        self.teach("new", day="2026-01-03", review=False)
+        self.run_cli("config", "maintenance-interval", "1")
+        out = self.run_cli("due", day="2026-03-10").stdout
+        self.assertLess(out.index("- new:"), out.index("- a:"))
+        self.assertIn("- a: A (overdue", out)
+        self.assertIn("(maintenance)", out.split("- a:")[1].split("\n")[0])
+        self.assertNotIn("(maintenance)", out.split("- new:")[1].split("\n")[0])
+        rows = {r["id"]: r for r in json.loads(self.run_cli("due", "--json", day="2026-03-10").stdout)}
+        self.assertTrue(rows["a"]["maintenance"])
+        self.assertFalse(rows["new"]["maintenance"])
+
+    def test_decayed_maintenance_items_still_come_first(self):
+        self.teach("a")
+        self.teach("b")
+        self.target("add", "t", "--title", "T", "--items", "a")
+        self.run_cli("graduate", "t", day="2026-01-03")
+        self.run_cli("record", "a", "--kind", "retrieval", "--grade", "again", day="2026-02-20")
+        out = self.run_cli("due", day="2026-02-25").stdout
+        self.assertLess(out.index("- a:"), out.index("- b:"))
+        self.assertIn("DECAYED (maintenance)", out)
+
+    def test_status_marks_maintenance_items(self):
+        self.graduated_pair()
+        self.teach("other")
+        out = self.run_cli("status", day="2026-01-03").stdout
+        self.assertEqual(sum("(maintenance)" in ln for ln in out.splitlines()), 2)
+
+    def test_a_workspace_without_targets_or_config_is_unaffected(self):
+        self.add()
+        self.run_cli("record", "closures", "--kind", "retrieval", "--grade", "good", day="2026-01-02")
+        self.assertEqual(self.due_of("closures"), "2026-01-05")
+        self.assertNotIn("(maintenance)", self.run_cli("due", day="2026-01-05").stdout)
+
+    def due_of(self, item):  # the Workspace helper `item` shows the item
+        return json.loads(self.run_cli("show", item).stdout)["srs"]["due"]
+
+    def item(self, item="closures"):
+        return json.loads(self.run_cli("show", item).stdout)
+
+
+class RetroTests(MaintenanceWorkspace):
+    def retro(self, *flags, day="2026-02-01"):
+        return self.run_cli("retro", *flags, day=day)
+
+    def data(self, day="2026-02-01"):
+        return json.loads(self.retro("--json", day=day).stdout)
+
+    def test_an_empty_workspace_prints_none_for_every_section(self):
+        out = self.retro().stdout
+        for head in ("Map", "Placement", "Sources", "Assessment", "Review", "Targets"):
+            self.assertRegex(out, rf"## {head}\nnone\n")
+
+    def test_map_section_lists_untouched_and_late_items(self):
+        self.plan("first", day="2026-01-01") if False else None
+        self.run_cli("plan", "early", "--title", "Early", day="2026-01-01")
+        self.run_cli("plan", "idle", "--title", "Idle", day="2026-01-01")
+        self.run_cli("plan", "known", "--title", "Known", day="2026-01-01")
+        self.run_cli("assume", "known", "--reason", "says so", day="2026-01-01")
+        self.run_cli("add", "early", "--q", "q?", "--a", "a", day="2026-01-05")
+        self.run_cli("plan", "late", "--title", "Late", day="2026-01-09")
+        self.run_cli("add", "extra", "--title", "Extra", "--q", "q?", "--a", "a", day="2026-01-10")
+        m = self.data()["map"]
+        self.assertEqual(m["total"], 5)
+        self.assertEqual(m["taught"], ["early", "extra"])
+        self.assertEqual(m["assumed"], ["known"])
+        self.assertEqual(m["never_touched"], ["idle", "late"])
+        self.assertEqual(m["first_lesson"], "2026-01-05")
+        self.assertEqual(m["added_after_first_lesson"], ["extra", "late"])
+        out = self.retro().stdout
+        self.assertIn("never touched: idle, late", out)
+        self.assertIn("added after the first lesson (2026-01-05): extra, late", out)
+
+    def test_placement_section(self):
+        self.run_cli("plan", "claimed", "--title", "Claimed")
+        self.run_cli("record", "claimed", "--kind", "independent", "--grade", "good", "--note", "cold")
+        self.run_cli("prompt", "claimed", "--q", "q?", "--a", "a")
+        self.run_cli("record", "claimed", "--kind", "retrieval", "--grade", "again", day="2026-01-03")
+        self.teach("easy")
+        self.run_cli("add", "hard", "--title", "Hard", "--q", "q?", "--a", "a")
+        self.run_cli("record", "hard", "--kind", "independent", "--grade", "again", "--hints", "2")
+        pl = self.data()["placement"]
+        self.assertEqual(pl["placed_out_then_failed"], ["claimed"])
+        self.assertEqual(pl["could_have_been_placed_out"], ["easy"])
+        self.assertIn("could have been placed out", self.retro().stdout)
+
+    def test_sources_section_counts_lessons_and_modes(self):
+        (self.ws / "sources" / "used.md").write_text(
+            '---\ntitle: "u"\norigin: "x"\nretrieved: 2026-01-01\ntrust: reviewed\ntier: official\n---\n\n[¶1] Text one.\n')
+        (self.ws / "sources" / "idle.md").write_text(
+            '---\ntitle: "i"\norigin: "x"\nretrieved: 2026-01-01\ntrust: unreviewed\ntier: unvetted\n---\n\n[¶1] Text.\n')
+        lessons = self.ws / "lessons"
+        (lessons / "g.html").write_text('<main data-mode="guide" data-source="used"><p>sources/used.md &para;1</p></main>')
+        (lessons / "au.html").write_text('<main data-mode="authored" data-gap="none exists">x sources/used.md ¶1</main>')
+        for item, rel in (("g", "lessons/g.html"), ("au", "lessons/au.html"), ("gone", "lessons/missing.html")):
+            self.plan(item)
+            self.run_cli("add", item, "--q", "q?", "--a", "a")
+            state = json.loads((self.ws / "state" / "items.json").read_text())
+            state["items"][item]["lesson"] = rel
+            (self.ws / "state" / "items.json").write_text(json.dumps(state))
+        src = self.data()["sources"]
+        self.assertEqual({r["slug"]: (r["tier"], r["lessons"]) for r in src["sources"]},
+                         {"used": ("official", 2), "idle": ("unvetted", 0)})
+        self.assertEqual(src["unreferenced"], ["idle"])
+        self.assertEqual(src["lessons"], {"guide": 1, "authored": 1})
+        self.assertIn("referenced by no lesson: idle", self.retro().stdout)
+
+    def test_assessment_section(self):
+        self.teach("a")
+        self.run_cli("record", "a", "--kind", "guided", "--grade", "good", "--hints", "2", day="2026-01-03")
+        ev = json.loads((self.ws / "state" / "items.json").read_text())
+        ev["items"]["a"]["evidence"][0].update(verdict="pass", override=None)
+        ev["items"]["a"]["evidence"][2].update(verdict="fail", override="grader misread")
+        (self.ws / "state" / "items.json").write_text(json.dumps(ev))
+        with (self.ws / "state" / "journal.jsonl").open("a") as f:
+            f.write(json.dumps({"date": "2026-01-03", "time": "10:00", "event": "hint", "item": "a",
+                                "text": "resubmitted after grader feedback"}) + "\n")
+        a = self.data()["assessment"]
+        self.assertEqual(a["attempts"], 3)
+        self.assertEqual(a["mean_hints"], 0.67)
+        self.assertEqual((a["verdict_pass"], a["verdict_fail"]), (1, 1))
+        self.assertEqual(a["overrides"], {"count": 1, "items": ["a"]})
+        self.assertEqual(a["resubmissions"], 1)
+
+    def test_review_section_tracks_decay_and_recovery(self):
+        self.teach("a", review=False)
+        self.teach("b", review=False)
+        self.run_cli("record", "a", "--kind", "retrieval", "--grade", "again", day="2026-01-10")
+        self.run_cli("record", "a", "--kind", "retrieval", "--grade", "again", day="2026-01-11")
+        self.run_cli("record", "a", "--kind", "retrieval", "--grade", "good", day="2026-01-12")
+        self.run_cli("record", "b", "--kind", "retrieval", "--grade", "again", day="2026-01-10")
+        r = self.data()["review"]
+        self.assertEqual(r["decayed"], [{"id": "a", "reviews_to_recover": 2}, {"id": "b", "reviews_to_recover": None}])
+        self.assertEqual(r["stored"], {"numerator": 1, "denominator": 4, "rate": 0.25})
+        out = self.retro().stdout
+        self.assertIn("a (2 review(s) to recover), b (not recovered)", out)
+
+    def test_targets_section_counts_days_from_the_first_journal_entry(self):
+        self.graduated_pair(day="2026-01-11")
+        self.plan("open-one")
+        self.target("add", "later", "--title", "L", "--items", "open-one")
+        t = {x["id"]: x for x in self.data()["targets"]}
+        self.assertEqual(t["t"]["graduated"], "2026-01-11")
+        self.assertEqual(t["t"]["days_from_start"], 10)
+        self.assertIsNone(t["later"]["graduated"])
+        self.assertIn("t: graduated, graduated 2026-01-11, 10 day(s) after the workspace started", self.retro().stdout)
+
+    def test_write_saves_retro_md_and_overwrites(self):
+        self.assertFalse((self.ws / "RETRO.md").exists())
+        self.retro()
+        self.assertFalse((self.ws / "RETRO.md").exists(), "retro alone must not write")
+        (self.ws / "RETRO.md").write_text("old")
+        self.retro("--write")
+        text = (self.ws / "RETRO.md").read_text()
+        self.assertTrue(text.startswith("# Retrospective (2026-02-01)"))
+        self.assertIn("## Targets", text)
+        r = self.retro("--json", "--write")
+        json.loads(r.stdout)
+
+
+class SourceLinkTests(LintWorkspace):
+    """LintWorkspace writes sources s (reviewed) and u (unreviewed)."""
+
+    def setUp(self):
+        super().setUp()
+        for i in ("a", "b", "c"):
+            self.run_cli("plan", i, "--title", i.upper())
+
+    def item(self, item):
+        return json.loads(self.run_cli("show", item).stdout)
+
+    def test_link_and_unlink_store_slugs_on_items(self):
+        r = self.run_cli("source", "link", "s", "--items", "a,b")
+        self.assertIn("linked to a, b", r.stdout)
+        self.run_cli("source", "link", "s", "--items", "a")
+        self.run_cli("source", "link", "u", "--items", "a")
+        self.assertEqual(self.item("a")["sources"], ["s", "u"])
+        self.assertEqual(self.item("b")["sources"], ["s"])
+        self.assertEqual(self.item("c")["sources"], [])
+        self.run_cli("source", "unlink", "s", "--items", "a,b")
+        self.assertEqual(self.item("a")["sources"], ["u"])
+        self.assertEqual(self.item("b")["sources"], [])
+
+    def test_unknown_slug_item_or_unlinked_unlink_is_refused(self):
+        r = self.run_cli("source", "link", "nope", "--items", "a", ok=False)
+        self.assertIn("unknown source 'nope'", r.stderr)
+        r = self.run_cli("source", "link", "s", "--items", "a,zz", ok=False)
+        self.assertIn("unknown item 'zz'", r.stderr)
+        self.assertEqual(self.item("a")["sources"], [], "a refused link changes nothing")
+        r = self.run_cli("source", "unlink", "s", "--items", "a", ok=False)
+        self.assertIn("not linked", r.stderr)
+
+    def test_plan_and_add_take_sources(self):
+        self.run_cli("plan", "d", "--title", "D", "--sources", "s,u")
+        self.assertEqual(self.item("d")["sources"], ["s", "u"])
+        self.run_cli("add", "d", "--q", "q?", "--a", "a", "--sources", "s")
+        self.assertEqual(self.item("d")["sources"], ["s", "u"])
+        self.run_cli("add", "e", "--title", "E", "--q", "q?", "--a", "a", "--sources", "u")
+        self.assertEqual(self.item("e")["sources"], ["u"])
+        r = self.run_cli("plan", "f", "--title", "F", "--sources", "nope", ok=False)
+        self.assertIn("unknown source", r.stderr)
+        self.assertNotIn("f", json.loads(self.run_cli("status", "--json").stdout)[0].values())
+
+    def test_coverage_lists_links_and_items_without_a_qualifying_source(self):
+        self.run_cli("source", "link", "s", "--items", "a")
+        self.run_cli("source", "link", "u", "--items", "b")
+        (self.ws / "lessons" / "gap.html").write_text('<main data-mode="authored" data-gap="nothing covers it">x</main>')
+        self.run_cli("add", "c", "--lesson", "lessons/gap.html", "--q", "q?", "--a", "a")
+        data = json.loads(self.run_cli("source", "coverage", "--json").stdout)
+        self.assertEqual([(r["id"], [(x["slug"], x["tier"]) for x in r["sources"]]) for r in data["items"]],
+                         [("a", [("s", "practitioner")]), ("b", [("u", "unvetted")]), ("c", [])])
+        self.assertEqual(data["without_qualifying_source"],
+                         [{"id": "b", "status": "uncovered"}, {"id": "c", "status": "gap recorded"}])
+        out = self.run_cli("source", "coverage").stdout
+        self.assertIn("a  sources: s (practitioner)", out)
+        self.assertIn("- b: uncovered", out)
+        self.assertIn("- c: gap recorded", out)
+
+    def test_coverage_with_everything_covered_says_none(self):
+        self.run_cli("source", "link", "s", "--items", "a,b,c")
+        self.assertIn("## No qualifying source linked\nnone", self.run_cli("source", "coverage").stdout)
+
+    def test_a_removed_source_shows_as_missing_and_does_not_crash(self):
+        self.run_cli("source", "link", "s", "--items", "a")
+        (self.ws / "sources" / "s.md").unlink()
+        data = json.loads(self.run_cli("source", "coverage", "--json").stdout)
+        self.assertEqual(data["items"][0]["sources"], [{"slug": "s", "tier": "missing"}])
+        self.assertIn({"id": "a", "status": "uncovered"}, data["without_qualifying_source"])
+        self.assertIn("s (missing)", self.run_cli("next").stdout)
+        self.run_cli("source", "unlink", "s", "--items", "a")
+        self.assertEqual(self.item("a")["sources"], [])
+
+    def test_reingesting_keeps_links_and_resets_the_tier(self):
+        origin = self.ws / "text.md"
+        origin.write_text("First paragraph.\n\nSecond paragraph.\n")
+        self.run_cli("ingest", str(origin), "--title", "Doc", "--tier", "official", "--reason", "own docs")
+        self.run_cli("source", "link", "doc", "--items", "a")
+        self.run_cli("ingest", str(origin), "--title", "Doc", "--force")
+        data = json.loads(self.run_cli("source", "coverage", "--json").stdout)
+        self.assertEqual(data["items"][0]["sources"], [{"slug": "doc", "tier": "unvetted"}])
+
+    def test_next_shows_linked_sources_on_ready_lines_and_json(self):
+        self.run_cli("source", "link", "s", "--items", "a")
+        self.run_cli("source", "link", "u", "--items", "a")
+        out = self.run_cli("next").stdout
+        self.assertIn("sources: s (practitioner), u (unvetted)", out)
+        self.assertIn("sources: none linked", out)
+        rows = {r["id"]: r for r in json.loads(self.run_cli("next", "--json").stdout)["ready"]}
+        self.assertEqual(rows["a"]["sources"], [{"slug": "s", "tier": "practitioner"}, {"slug": "u", "tier": "unvetted"}])
+        self.assertEqual(rows["b"]["sources"], [])
+
+    def test_cold_start_advice_counts_items_without_a_qualifying_source(self):
+        out = self.run_cli("stage").stdout
+        self.assertIn("advice: 3 item(s) have no qualifying source linked (learnloop source coverage)", out)
+        self.run_cli("source", "link", "s", "--items", "a,b")
+        self.assertIn("advice: 1 item(s) have no qualifying source linked", self.run_cli("stage").stdout)
+        self.run_cli("source", "link", "s", "--items", "c")
+        self.assertNotIn("no qualifying source linked", self.run_cli("stage").stdout)
+
+    def test_no_advice_when_no_source_is_ingested(self):
+        for p in (self.ws / "sources").glob("*.md"):
+            p.unlink()
+        self.assertNotIn("no qualifying source linked", self.run_cli("stage").stdout)
+
+    def test_show_includes_the_sources_list_and_old_items_show_empty(self):
+        self.run_cli("source", "link", "s", "--items", "a")
+        self.assertEqual(self.item("a")["sources"], ["s"])
+        state = json.loads((self.ws / "state" / "items.json").read_text())
+        self.assertNotIn("sources", state["items"]["b"], "an unlinked item gets no key")
+        self.assertEqual(self.item("b")["sources"], [])
+
+
+class PlacedOutStatsTests(StatsWorkspace):
+    def test_first_attempt_rate_counts_taught_items_only(self):
+        ev = self.ev
+        self.put({
+            "taught-pass": self.item(evidence=[ev("independent", "good", "2026-01-03")]),
+            "taught-fail": self.item(evidence=[ev("independent", "again", "2026-01-03"),
+                                               ev("independent", "good", "2026-01-04")]),
+            "placed-a": self.item(evidence=[ev("independent", "good", "2026-01-02")], placed="2026-01-02"),
+            "placed-b": self.item(evidence=[ev("independent", "good", "2026-01-02")], placed="2026-01-02"),
+        })
+        data = self.stats()
+        self.assertEqual(data["independent_first_attempt"], {"numerator": 1, "denominator": 2, "rate": 0.5})
+        self.assertEqual(data["taught_items"], 2)
+        self.assertEqual(data["placed_out"], {"count": 2, "items": ["placed-a", "placed-b"]})
+        self.assertIn("item_count", data)
+        self.assertEqual(data["independent_first_attempt_by_mode"]["unknown"]["denominator"], 2)
+        out = self.run_cli("stats", day="2026-03-01").stdout
+        self.assertIn("Independent first-attempt pass rate (taught items)", out)
+        self.assertRegex(out, r"Items placed out \(not in the rate above\)\s+2")
+
+    def test_a_workspace_with_no_placed_items_is_unchanged(self):
+        self.put({"a": self.item(evidence=[self.ev("independent", "good", "2026-01-03")])})
+        data = self.stats()
+        self.assertEqual(data["independent_first_attempt"]["denominator"], 1)
+        self.assertEqual(data["placed_out"], {"count": 0, "items": []})
+
+
+
+class AssessTests(MapWorkspace):
+    def fail_independent(self, item="closures", day="2026-01-01"):
+        self.run_cli("record", item, "--kind", "independent", "--grade", "again", day=day)
+
+    def test_a_taught_item_with_no_independent_pass_is_listed_under_assess(self):
+        self.add()
+        self.plan("fresh")
+        out = self.run_cli("next").stdout
+        self.assertIn("## Assess", out)
+        self.assertLess(out.index("## Assess"), out.index("## Ready"))
+        line = out.split("## Assess")[1].split("## Ready")[0].strip()
+        self.assertTrue(line.startswith("- closures: Closures (taught); needs independent pass"), line)
+        self.assertNotIn("last attempt failed", line)
+        rows = json.loads(self.run_cli("next", "--json").stdout)["assess"]
+        self.assertEqual([(r["id"], r["level"], r["last_failed"]) for r in rows], [("closures", "taught", False)])
+
+    def test_a_failed_attempt_adds_the_repair_pointer_and_assess_follows_repair(self):
+        self.add()
+        self.fail_independent()
+        out = self.run_cli("next").stdout
+        self.assertIn("; last attempt failed: learnloop repair closures", out)
+        self.assertTrue(json.loads(self.run_cli("next", "--json").stdout)["assess"][0]["last_failed"])
+        self.add("sticky")
+        self.run_cli("misconception", "add", "sticky", "a wrong belief")
+        out = self.run_cli("next").stdout
+        self.assertLess(out.index("## Repair first"), out.index("## Assess"))
+        assess = out.split("## Assess")[1]
+        self.assertNotIn("sticky", assess, "an item under Repair is not listed again")
+        self.assertIn("closures", assess)
+
+    def test_independent_items_and_planned_items_are_not_assessed(self):
+        self.add()
+        self.plan("fresh")
+        self.pass_independent("closures")
+        out = self.run_cli("next").stdout
+        self.assertNotIn("## Assess", out)
+        self.assertEqual(json.loads(self.run_cli("next", "--json").stdout)["assess"], [])
+
+    def test_stage_counts_assess_for_continue_and_names_it_separately(self):
+        (self.ws / "MISSION.md").write_text("# Mission\n\n## Why\nTo ship.\n")
+        self.add()
+        self.fail_independent()
+        self.plan("b")
+        day = "2026-01-01"
+        data = json.loads(self.run_cli("stage", "--json", day=day).stdout)
+        self.assertEqual(data["stage"], "continue")
+        self.assertEqual(data["reasons"], ["nothing is due; 1 item(s) need an independent attempt: closures; "
+                                           "1 item(s) ready: b"])
+        self.assertNotIn("blocked or assumed", json.dumps(data))
+
+    def test_stage_with_only_assess_does_not_claim_the_map_is_blocked(self):
+        (self.ws / "MISSION.md").write_text("# Mission\n\n## Why\nTo ship.\n")
+        self.add()
+        self.fail_independent()
+        data = json.loads(self.run_cli("stage", "--json").stdout)
+        self.assertEqual(data["stage"], "continue")
+        self.assertEqual(data["reasons"], ["nothing is due; 1 item(s) need an independent attempt: closures"])
+
+    def test_resume_shows_assess_items(self):
+        self.add()
+        self.fail_independent()
+        out = self.run_cli("resume").stdout
+        nxt = out.split("## Next to teach")[1].split("## Items")[0]
+        self.assertIn("Needs an independent attempt:", nxt)
+        self.assertIn("last attempt failed: learnloop repair closures", nxt)
+        self.assertNotIn("blocked or assumed", nxt)
+
+
+class StaleAttemptTests(MapWorkspace):
+    def open_attempt(self, day="2026-01-01", kind="guided", task="Write a counter factory"):
+        self.run_cli("start", "closures", "--kind", kind, "--task", task, day=day)
+
+    def journal_notes(self):
+        return [e for e in self.journal_events() if e["event"] == "note"]
+
+    def test_resume_closes_an_unanswered_attempt_from_an_earlier_day(self):
+        self.add()
+        self.open_attempt()
+        self.run_cli("hint", "closures", "--note", "think about scope")
+        out = self.run_cli("resume", day="2026-01-02").stdout
+        lines = out.splitlines()
+        self.assertEqual(lines[0].split(":")[0], "Stage")
+        self.assertEqual(lines[1], "closed an unanswered attempt on 'closures' from 2026-01-01; "
+                                   "ask again if it still matters")
+        self.assertIn("## Attempt in progress\nnone", out)
+        self.assertIsNone(self.item().get("attempt"))
+        self.assertEqual(self.item()["evidence"], [])
+        note = self.journal_notes()[-1]
+        self.assertEqual(note["item"], "closures")
+        self.assertEqual(note["text"], "abandoned unanswered attempt on 'closures' from 2026-01-01 "
+                                       "(guided): Write a counter factory [1 hint(s) were logged]")
+
+    def test_due_closes_it_prints_the_line_first_and_still_asks_the_review(self):
+        self.add()
+        self.open_attempt()
+        out = self.run_cli("due", day="2026-01-02").stdout
+        self.assertTrue(out.startswith("closed an unanswered attempt on 'closures' from 2026-01-01"), out)
+        self.assertIn("1 item(s) due on 2026-01-02", out)
+        self.assertIsNone(self.item().get("attempt"))
+        self.assertEqual(self.run_cli("due", day="2026-01-02").stdout.count("closed an unanswered"), 0)
+
+    def test_due_json_stays_valid_json(self):
+        self.add()
+        self.open_attempt()
+        r = self.run_cli("due", "--json", day="2026-01-02")
+        self.assertEqual(json.loads(r.stdout)[0]["id"], "closures")
+        self.assertIn("closed an unanswered attempt", r.stderr)
+
+    def test_long_tasks_are_truncated_in_the_journal(self):
+        self.add()
+        self.open_attempt(task="x" * 200)
+        self.run_cli("resume", day="2026-01-02")
+        self.assertTrue(self.journal_notes()[-1]["text"].endswith(": " + "x" * 80))
+
+    def test_an_attempt_with_a_submitted_answer_survives_the_day_change(self):
+        self.add()
+        self.open_attempt(kind="independent")
+        self.run_cli("submit", "closures", "--answer", "my answer")
+        out = self.run_cli("resume", day="2026-01-05").stdout
+        self.assertNotIn("closed an unanswered", out)
+        self.assertIn("answer submitted: yes (9 characters), opened 2026-01-01", out)
+        self.assertNotIn("closed an unanswered", self.run_cli("due", day="2026-01-05").stdout)
+        self.assertIsNotNone(self.item().get("attempt"))
+
+    def test_an_attempt_started_today_is_untouched(self):
+        self.add()
+        self.open_attempt(day="2026-01-02")
+        out = self.run_cli("resume", day="2026-01-02").stdout
+        self.assertNotIn("closed an unanswered", out)
+        self.run_cli("due", day="2026-01-02")
+        self.assertIsNotNone(self.item().get("attempt"))
 
 
 if __name__ == "__main__":

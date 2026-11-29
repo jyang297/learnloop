@@ -27,7 +27,9 @@ A target is one thing the learner wants to be able to do. It links the items tha
 
 An `assumed` item meets a target whose level is `independent`: `learnloop assume` is the learner's stated waiver, with its reason on record. The graduation report lists it as assumed, with no evidence. It does not meet a `mastered` target, and an assumed capstone does not count.
 
-A target is `open` until every linked item meets the level, no linked item is `DECAYED`, and the capstone is met. Then it is `ready`. `learnloop graduate <id>` records the graduation and writes `graduations/<id>.md` with the evidence behind it. A graduated target never reverts. If a linked item later falls below the level or decays, the target shows `graduated, N item(s) slipped since` and lists them. Graduating one target does not end the workspace: the others stay open, and the review schedule keeps running.
+A target is `open` until every linked item meets the level, no linked item is `DECAYED`, and the capstone is met. Then it is `ready`. `learnloop graduate <id>` records the graduation and writes `graduations/<id>.md` with the evidence behind it. A graduated target never reverts. If a linked item later falls below the level or decays, the target shows `graduated, N item(s) slipped since` and lists them. The learner may graduate a target that is not ready: `learnloop graduate <id> --force "<their reason>"`. Use it only when the learner asks for it. The report and the target list then say it was graduated by the learner's decision and list what was not met. Graduating one target does not end the workspace: the others stay open, and the review schedule keeps running.
+
+After a target graduates, its items are in maintenance: every target they serve is graduated. A passing review of such an item is scheduled at least `learnloop config maintenance-interval` days out (default 30), whatever the normal interval would be. Graduating pushes items that have passed a retrieval out to that interval at once, except decayed ones. A failed review of a maintenance item resets it as for any item, and its target shows it as slipped.
 
 ## Evidence kinds
 
@@ -53,7 +55,7 @@ A target is `open` until every linked item meets the level, no linked item is `D
 
 A hint is anything you gave the user that they needed to proceed: a nudge, a pointer to the lesson, a partial step, confirming they are on the right track.
 
-Do not count hints from memory. Open the attempt with `learnloop start <id> --kind .. --task ..`, and run `learnloop hint <id> --note ".."` at the moment you give each one. `learnloop record` then uses the logged count, and takes the kind and task from the attempt. If your context is compacted mid-attempt, `learnloop resume` shows the attempt and its hints so far.
+Do not count hints from memory. Open the attempt with `learnloop start <id> --kind .. --task ..`, and run `learnloop hint <id> --note ".."` at the moment you give each one. `learnloop record` then uses the logged count, and takes the kind and task from the attempt. If your context is compacted mid-attempt, `learnloop resume` shows the attempt and its hints so far. An attempt started on an earlier day that has no submitted answer is closed by `resume` and `due`: no evidence is recorded and the journal notes it. An attempt with a submitted answer stays open until you record it.
 
 More than one hint means the attempt cannot pass the `independent` or `transfer` gate, whatever the task was meant to be. Any hint means a `retrieval` cannot prove retention.
 
