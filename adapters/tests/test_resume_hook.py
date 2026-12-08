@@ -28,7 +28,9 @@ class HookTests(unittest.TestCase):
         self.tmp = Path(self._tmp.name).resolve()
         self.ws = self.tmp / "ws"
         self.ws.mkdir()
+        self.home = self.tmp / "learnloop-home"  # never the real ~/.learnloop
         r = subprocess.run([sys.executable, str(CLI), "init"], cwd=self.ws,
+                           env=dict(os.environ, LEARNLOOP_HOME=str(self.home)),
                            capture_output=True, text=True, input="")
         self.assertEqual(r.returncode, 0, r.stderr)
         (self.ws / "MISSION.md").write_text("# Mission\n\n## Why\nLearn closures.\n")
@@ -42,6 +44,7 @@ class HookTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k not in ("LEARNLOOP_GRADER",)}
         env["PATH"] = path if path is not None else clean_path()
         env["LEARNLOOP_TODAY"] = "2026-01-01"
+        env["LEARNLOOP_HOME"] = str(self.home)
         env.update(extra_env or {})
         return subprocess.run([str(hook), *args], cwd=cwd or self.tmp, env=env,
                               capture_output=True, text=True, input=stdin, timeout=60)
@@ -142,7 +145,7 @@ class HookTests(unittest.TestCase):
         self.assertBriefing(self.run_hook([str(self.ws)], hook=link))
 
     def test_attempt_in_progress_reaches_the_briefing(self):
-        env = dict(os.environ, LEARNLOOP_TODAY="2026-01-01")
+        env = dict(os.environ, LEARNLOOP_TODAY="2026-01-01", LEARNLOOP_HOME=str(self.home))
         for args in (["add", "closures", "--title", "Closures", "--q", "q?", "--a", "a."],
                      ["start", "closures", "--kind", "independent", "--task", "Explain a closure"],
                      ["hint", "closures", "--note", "think about scope"]):

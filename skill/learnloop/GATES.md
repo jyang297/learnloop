@@ -29,6 +29,8 @@ An `assumed` item meets a target whose level is `independent`: `learnloop assume
 
 A target is `open` until every linked item meets the level, no linked item is `DECAYED`, and the capstone is met. Then it is `ready`. `learnloop graduate <id>` records the graduation and writes `graduations/<id>.md` with the evidence behind it. A graduated target never reverts. If a linked item later falls below the level or decays, the target shows `graduated, N item(s) slipped since` and lists them. The learner may graduate a target that is not ready: `learnloop graduate <id> --force "<their reason>"`. Use it only when the learner asks for it. The report and the target list then say it was graduated by the learner's decision and list what was not met. Graduating one target does not end the workspace: the others stay open, and the review schedule keeps running.
 
+A target may carry a deadline (`--deadline YYYY-MM-DD`). Its pace assumes one item a day: it is `behind` when more items are left than days, and `overdue` once the date has passed, and `stage`, `next` and `today` say so. The graduation report states the deadline and whether it was met.
+
 After a target graduates, its items are in maintenance: every target they serve is graduated. A passing review of such an item is scheduled at least `learnloop config maintenance-interval` days out (default 30), whatever the normal interval would be. Graduating pushes items that have passed a retrieval out to that interval at once, except decayed ones. A failed review of a maintenance item resets it as for any item, and its target shows it as slipped.
 
 ## Evidence kinds
@@ -84,6 +86,8 @@ If the harness has no headless model command, there are two manual modes:
 A misconception is a specific wrong belief the user holds, such as "a closure copies the variable's value". A gap in knowledge, such as not knowing what a closure is, is not one; teach it instead. Record one with `learnloop misconception add <id> "<belief>"` as soon as you see it.
 
 An open misconception blocks `mastered`. The item stays at the level its evidence gives, and `learnloop status` lists the misconception as still needed.
+
+`due` asks for a variant built around the item's oldest open misconception, and that request replaces the stored prompt and the ordinary variant rule. Open it with `--variant-of <n> --misconception <k>`. The grader fails an answer consistent with the wrong belief. A hint-free pass is observed evidence against the belief, and `record` says so, but it never resolves the misconception.
 
 Resolve it with `learnloop misconception resolve <id> <n> --note ".."` only after you have seen the user act correctly where the belief would have led them wrong, without being prompted. The user saying they understand now does not count. Put what they did in the note.
 

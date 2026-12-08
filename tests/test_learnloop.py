@@ -17,15 +17,21 @@ class Workspace(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.ws = Path(self._tmp.name).resolve()
+        # Everything the CLI keeps outside a workspace (the registry, the transcript) lives under
+        # LEARNLOOP_HOME. Every call gets this throwaway directory, never the real ~/.learnloop.
+        self._home_tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._home_tmp.name).resolve()
         self.run_cli("init", day="2026-01-01")
 
     def tearDown(self):
         self._tmp.cleanup()
+        self._home_tmp.cleanup()
 
     def run_cli(self, *args, day="2026-01-01", ok=True, cwd=None, stdin=None, env=None):
         full = {k: v for k, v in os.environ.items()
-                if k not in ("LEARNLOOP_GRADER", "LEARNLOOP_GRADER_TIMEOUT")}
-        full.update(LEARNLOOP_TODAY=day, **(env or {}))
+                if k not in ("LEARNLOOP_GRADER", "LEARNLOOP_GRADER_TIMEOUT", "LEARNLOOP_NOTIFY_CMD")}
+        full.update(LEARNLOOP_TODAY=day, LEARNLOOP_HOME=str(self.home))
+        full.update(env or {})
         r = subprocess.run([sys.executable, str(CLI), *args], cwd=cwd or self.ws,
                            env=full, capture_output=True, text=True,
                            input=stdin if stdin is not None else "")
@@ -1182,7 +1188,8 @@ class IntegrityTests(GraderWorkspace):
 
 class MapWorkspace(GraderWorkspace):
     def plan(self, item, requires=None, title=None, why=None, ok=True):
-        args = ["plan", item, "--title", title or item.title()]
+        # --because is required once the first lesson has been delivered, and harmless before it
+        args = ["plan", item, "--title", title or item.title(), "--because", "test setup"]
         if requires:
             args += ["--requires", requires]
         if why:
@@ -1608,8 +1615,8 @@ class OldFormatMapTests(MapWorkspace):
         self.assertFalse((self.ws / "export" / "obsidian" / "MAP.md").exists())
         self.run_cli("export", "anki", day=day)
         self.run_cli("show", "old-one", day=day)
-        self.run_cli("requires", "old-two", "--add", "old-one", day=day)
-        self.run_cli("plan", "new-planned", "--title", "N", "--requires", "old-two", day=day)
+        self.run_cli("requires", "old-two", "--add", "old-one", "--because", "test setup", day=day)
+        self.run_cli("plan", "new-planned", "--title", "N", "--requires", "old-two", "--because", "test setup", day=day)
         self.run_cli("start", "old-two", "--kind", "independent", "--task", "t", day=day)
         self.run_cli("record", "old-two", "--grade", "good", day=day)
         self.run_cli("misconception", "add", "old-one", "x", day=day)
@@ -2909,7 +2916,7 @@ class LessonModeStatsTests(ModeLintWorkspace):
         self.assertEqual([self.mode(i) for i in ("g", "a", "o", "n")], ["guide", "authored", "unknown", "unknown"])
 
     def test_converting_a_planned_item_stores_the_mode(self):
-        self.run_cli("plan", "p", "--title", "P")
+        self.run_cli("plan", "p", "--title", "P", "--because", "test setup")
         self.run_cli("add", "p", "--lesson", "lessons/g.html")
         self.assertEqual(self.mode("p"), "guide")
 
@@ -4100,7 +4107,7 @@ class RetroTests(MaintenanceWorkspace):
         self.run_cli("plan", "known", "--title", "Known", day="2026-01-01")
         self.run_cli("assume", "known", "--reason", "says so", day="2026-01-01")
         self.run_cli("add", "early", "--q", "q?", "--a", "a", day="2026-01-05")
-        self.run_cli("plan", "late", "--title", "Late", day="2026-01-09")
+        self.run_cli("plan", "late", "--title", "Late", "--because", "test setup", day="2026-01-09")
         self.run_cli("add", "extra", "--title", "Extra", "--q", "q?", "--a", "a", day="2026-01-10")
         m = self.data()["map"]
         self.assertEqual(m["total"], 5)

@@ -17,6 +17,11 @@ A learning pipeline that runs in any coding agent: pi, Codex CLI, opencode, Clau
 | Stage | The session stage derived from the workspace, so every runtime starts in the same place | `learnloop stage`, `resume` |
 | Lesson linter | Checks each lesson for citations, source references that resolve, verbatim quotations, filler phrases, working links, equal-length quiz options and recognition-only prompts. `--verify` has the grader check that each claim the agent authored is supported by the paragraph it cites | `learnloop lint` |
 | Source tiers and lesson modes | Labels each source `official`, `canonical`, `practitioner` or `unvetted`, and holds lessons to a mode: a guide to a qualifying source, or an authored lesson with a stated gap | `learnloop source`, `ingest`, `lint` |
+| Changes with reasons | After the first lesson, every change to the map says why. `changes` lists them for the learner and `resume` repeats the last session's | `learnloop plan`, `requires`, `target link` (`--because`), `changes` |
+| Deadlines | A target can carry a date and reports its pace: items left, days left, on-track, behind or overdue | `learnloop target --deadline`, `stage`, `next`, `today` |
+| Teaching preferences | How the learner wants to be taught, kept apart from facts about them and printed in full at session start | `learnloop context add --kind preference`, `resume` |
+| Misconception-targeted reviews | An item with an open misconception is reviewed with a variant built so that the belief gives a wrong answer | `learnloop due`, `start --misconception`, `record` |
+| Daily summary and transcript | What is due, done, missed and behind across every workspace, a daily notification, and a record of what the learner can do | `learnloop today`, `notify`, `transcript`, `workspaces` |
 | Outcome statistics | Delayed retention, transfer and first-attempt pass rates, hints, time to independence and items that need attention, all computed from recorded evidence | `learnloop stats` |
 
 ## Why it is portable
@@ -35,7 +40,7 @@ Nothing depends on a particular harness.
 ./install.sh
 ```
 
-Links the skill into `~/.agents/skills/learnloop` and the CLI into `~/.local/bin/learnloop`. Add `--claude` to also link into `~/.claude/skills`. `--uninstall` removes the links. Nothing is copied, so edits in this repo take effect immediately.
+Links the skill into `~/.agents/skills/learnloop` and the CLI into `~/.local/bin/learnloop`. Add `--claude` to also link into `~/.claude/skills`, and `--daily-reminder HH:MM` for the daily notification (see Daily summary and reminder). `--uninstall` removes the links and the reminder. Nothing is copied, so edits in this repo take effect immediately.
 
 ### If you do not know which agent you will use
 
@@ -84,6 +89,11 @@ learnloop graduate      # report on every target; `graduate <id>` graduates a re
 learnloop retro         # how the workspace went (--write saves RETRO.md)
 learnloop context list  # facts the learner stated (context add "<fact>", context remove <n>)
 learnloop placement skip --reason ".."  # record that placement is not being run
+learnloop changes    # what changed in the learner's path since a date, with the reasons (--since YYYY-MM-DD)
+learnloop today      # across all workspaces: due, done, missed, behind (--line, --json)
+learnloop notify     # send that summary as a notification (--dry-run)
+learnloop workspaces list  # the registry `today` reads (add, remove, prune)
+learnloop transcript # what the learner can do, across workspaces (--write saves TRANSCRIPT.md)
 ```
 
 The agent proposes the map from the mission and registers it; the CLI stores it and works out what is ready:
@@ -95,9 +105,24 @@ learnloop assume basics --reason "stated 5 years of JS"   # known without eviden
 learnloop add closures --lesson lessons/0001-closures.html --q ".." --a ".."  # converts a planned item
 learnloop requires closures --add scope --remove basics
 learnloop prepare closures --lesson lessons/0001-closures.html --q ".." --a ".."  # lesson written ahead, still planned
-learnloop target add ship-it --title "Ship the site" --items basics,closures --capstone deploy-it
+learnloop target add ship-it --title "Ship the site" --items basics,closures --capstone deploy-it --deadline 2026-03-01
+learnloop requires closures --add scope --because "the first lesson showed it is needed"   # after teaching starts, a map change needs a reason
 learnloop graduate ship-it                                # when `learnloop graduate` says it is ready
 ```
+
+## Daily summary and reminder
+
+`learnloop today` reads every workspace in the registry and prints, for the current date, what to do (reviews due with a two minute estimate each, and the next item to learn), what was done today, what was missed and which targets are behind their deadline. It changes nothing and runs from any directory. `--line` prints one line for a notification and nothing when there is nothing to report. `--json` prints the same data.
+
+`init` and `resume` add a workspace to the registry, `workspaces add <path>` adds one by hand, and `workspaces prune` drops paths that no longer exist. The registry, and the file `learnloop transcript --write` saves, live in `LEARNLOOP_HOME`, which defaults to `~/.learnloop`.
+
+`learnloop notify` sends the `--line` summary. It runs `LEARNLOOP_NOTIFY_CMD` with the line as its last argument when that is set, otherwise `osascript` on macOS, otherwise `notify-send`, otherwise it prints the line. `--dry-run` shows what it would send.
+
+```bash
+./install.sh --daily-reminder 09:00   # macOS: a launchd agent that runs `learnloop notify` every day at 09:00
+```
+
+On other systems the same command prints the equivalent crontab line and changes nothing. `./install.sh --uninstall` removes the agent. `learnloop transcript` lists what the learner can do: each graduated target with its evidence counts (independent passes judged by a grader, transfer passes, items retained after a delayed retrieval, items slipped since), then what is in progress.
 
 ## Guide lessons and authored lessons
 
@@ -138,11 +163,13 @@ state/items.json     items, prerequisites, retrieval prompts, evidence, schedule
 state/journal.jsonl  append-only log of what happened, read by `resume` (CLI-owned)
 state/config.json    optional, holds the grader command (`learnloop config`) and a skipped placement
 state/targets.json   optional, graduation targets and their links (`learnloop target`)
-state/context.json   optional, facts the learner stated (`learnloop context`)
+state/context.json   optional, facts the learner stated and how they want to be taught (`learnloop context`)
 graduations/         one report per graduated target
 sources/             ingested source text with numbered paragraphs, front matter holds the tier
 export/              Obsidian notes and anki.tsv
 ```
+
+Outside any workspace, `LEARNLOOP_HOME` (default `~/.learnloop`) holds `workspaces.json`, the registry of workspaces, and `TRANSCRIPT.md` once `learnloop transcript --write` has run.
 
 ## Repo layout
 
@@ -155,6 +182,7 @@ skill/learnloop/teach/          vendored copy of teach (MIT), see UPSTREAM
 skill/learnloop/scripts/        the CLI
 tools/sync-teach.sh             re-vendor teach from upstream
 tests/                          python3 -m unittest discover -s tests
+adapters/tests/                 python3 -m unittest discover -s adapters/tests (resume hook, install.sh)
 ```
 
 `teach/TEACH.md` is upstream's `SKILL.md`, renamed so harnesses that scan recursively do not register a second `teach` skill. To pick up upstream changes, update your installed copy and run `tools/sync-teach.sh`, then review the diff.
@@ -179,6 +207,10 @@ tests/                          python3 -m unittest discover -s tests
 - `assume` is only for planned items. An assumed item is never reported as mastered.
 - A target links items, a required level (`independent` or `mastered`) and an optional capstone item. It is `open` until every linked item meets the level, none is `DECAYED` and the capstone is `independent` or `mastered`; then `ready`; `graduate <id>` makes it `graduated` and writes `graduations/<id>.md`. A graduated target never reverts: items that fall below the level are reported as slipped.
 - Items in maintenance (linked to at least one target, every target graduated) wait at least `maintenance-interval` days (default 30) after a passing review. `graduate <id>` pushes the items that have passed a retrieval out to that interval at once, except decayed ones. `due` lists them after the other items and marks them `(maintenance)`.
+- After the first lesson has been delivered, `plan`, `requires` and `target link` (when it changes items, level, capstone or deadline) need `--because "<reason>"`. The reason is stored in the journal, `changes` lists it, and `resume` repeats the last session's changes.
+- A target's deadline gives it a pace of one item a day: `behind` when more items are left than days, `overdue` once the date has passed. `target list`, `target show`, `stage`, `next` and `today` report it, and the graduation report says whether the deadline was met.
+- `context add --kind preference` records how the learner wants to be taught. `resume` prints preferences in full. A lesson example that says `data-scenario="learner"` may cite facts only.
+- An item with an open misconception is reviewed with a variant built so that the belief gives a wrong answer (`start --variant-of <n> --misconception <k>`). The grader fails an answer consistent with the belief. A hint-free pass makes `record` suggest resolving the misconception, and it never resolves it itself.
 - `retro` is a read-only report on the map, placement, sources, assessment, review and targets. `--write` saves it as `RETRO.md`.
 - An item records the sources that cover it (`sources` on the item). `source coverage` lists the items with no linked source of a qualifying tier, and `next` shows each ready item's sources.
 - `prepare` stores a lesson and prompts on a planned item without changing its level. `add` uses them when no `--lesson` or `--q` is given and then removes them.

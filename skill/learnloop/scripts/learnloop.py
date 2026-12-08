@@ -61,6 +61,16 @@ RESUBMIT_NOTE = "resubmitted after grader feedback"
 DEFAULT_REVIEW_CAP = 20  # most items `due` presents per day; `config review-cap` changes it
 DEFAULT_MAINTENANCE_INTERVAL = 30  # days between reviews of an item whose targets are all graduated
 REPAIR_EVIDENCE = 3  # failed evidence entries `repair` lists
+REVIEW_MINUTES = 2  # minutes `today` estimates for one review
+MAX_MISSED_LISTED = 5  # missed items `today` lists per workspace
+MAX_CHANGE_LINES = 8  # lines of "Changed last session" that `resume` prints
+REGISTRY_FILE = "workspaces.json"
+TRANSCRIPT_FILE = "TRANSCRIPT.md"
+CONTEXT_KINDS = ("fact", "preference")
+PACES = ("on-track", "behind", "overdue")
+CHANGE_EVENTS = ("plan", "requires", "assume", "placement", "target", "source", "prepare", "add", "graduate",
+                 "misconception", "resolved")
+BECAUSE = " because: "  # joins a change and its reason in a journal entry's text
 START_EASE = 2.5
 MIN_EASE = 1.3
 
@@ -145,6 +155,83 @@ def read_journal(ws: Path) -> list:
     if not path.is_file():
         return []
     return [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
+
+
+def home_dir() -> Path:
+    """Where learnloop keeps what belongs to no single workspace. LEARNLOOP_HOME overrides ~/.learnloop."""
+    env = os.environ.get("LEARNLOOP_HOME", "").strip()
+    return Path(env).expanduser() if env else Path.home() / ".learnloop"
+
+
+def load_registry() -> list:
+    """[{"path", "added"}] from LEARNLOOP_HOME/workspaces.json. An absent file is an empty registry."""
+    path = home_dir() / REGISTRY_FILE
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise Fail(f"{path} is not valid JSON ({e})")
+    rows = data.get("workspaces") if isinstance(data, dict) else None
+    if not (isinstance(rows, list) and all(isinstance(r, dict) and isinstance(r.get("path"), str) for r in rows)):
+        raise Fail(f"{path} must hold an object with a 'workspaces' list of {{path, added}} objects")
+    return rows
+
+
+def save_registry(rows: list) -> None:
+    home = home_dir()
+    home.mkdir(parents=True, exist_ok=True)
+    path = home / REGISTRY_FILE
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"version": 1, "workspaces": rows}, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+
+
+def registry_add(ws: Path) -> bool:
+    """Record a workspace path. True when it was new."""
+    rows = load_registry()
+    key = str(ws)
+    if any(r["path"] == key for r in rows):
+        return False
+    rows.append({"path": key, "added": today().isoformat()})
+    save_registry(rows)
+    return True
+
+
+def register_workspace(ws: Path) -> None:
+    """Join the registry. Never fails the command that calls it."""
+    try:
+        registry_add(ws.resolve())
+    except Exception:  # noqa: BLE001 - registration is a convenience, not a requirement
+        pass
+
+
+def with_reason(text: str, because) -> str:
+    return text + (BECAUSE + " ".join(because.split()) if because and because.strip() else "")
+
+
+def split_reason(text: str) -> tuple:
+    """(text, reason or None) from a journal entry written by with_reason."""
+    head, sep, tail_ = text.partition(BECAUSE)
+    return (head, tail_.strip() or None) if sep else (text, None)
+
+
+def lessons_started(ws: Path) -> bool:
+    """True once the first lesson has been delivered (an `add` event is in the journal)."""
+    return any(e["event"] == "add" for e in read_journal(ws))
+
+
+def require_because(ws: Path, because, what: str) -> None:
+    """After the first lesson a change to the map must say why."""
+    if lessons_started(ws) and not (because or "").strip():
+        raise Fail(f"teaching has started, so {what} needs a reason: add --because \"<why the path changes>\"")
+
+
+def parse_date(text, flag: str) -> dt.date:
+    try:
+        return dt.date.fromisoformat((text or "").strip())
+    except ValueError:
+        raise Fail(f"{flag} must be a date like 2026-03-01 (YYYY-MM-DD), got {text!r}")
 
 
 def get_item(state: dict, item_id: str) -> dict:
@@ -545,6 +632,7 @@ def cmd_init(args) -> None:
     if not agents.exists():
         cli = Path(__file__).resolve()
         agents.write_text(WORKSPACE_AGENTS_MD.format(skill=cli.parent.parent / "SKILL.md", cli=cli))
+    register_workspace(ws)
     print(f"initialised teaching workspace at {ws}")
     print("next: interview the learner and write MISSION.md (see teach/MISSION-FORMAT.md)")
 
@@ -650,6 +738,7 @@ def cmd_plan(args) -> None:
     reqs = split_ids(args.requires)
     validate_requires(state, args.id, reqs)
     slugs = check_source_slugs(ws, split_ids(args.sources))
+    require_because(ws, args.because, "a new item")
     item = state["items"][args.id] = {
         "title": args.title, "lesson": None, "created": today().isoformat(), "prompts": [],
         "evidence": [], "srs": None, "planned": True, "requires": reqs}
@@ -658,8 +747,8 @@ def cmd_plan(args) -> None:
     if slugs:
         item["sources"] = slugs
     save(ws, state)
-    journal(ws, "plan", args.id, args.title + (f" (requires {', '.join(reqs)})" if reqs else "")
-            + (f" (sources {', '.join(slugs)})" if slugs else ""))
+    journal(ws, "plan", args.id, with_reason(args.title + (f" (requires {', '.join(reqs)})" if reqs else "")
+                                             + (f" (sources {', '.join(slugs)})" if slugs else ""), args.because))
     print(f"planned '{args.id}'" + (f", requires {', '.join(reqs)}" if reqs else "")
           + (f", sources {', '.join(slugs)}" if slugs else ""))
 
@@ -679,9 +768,11 @@ def cmd_requires(args) -> None:
     new = [r for r in cur if r not in remove] + [r for r in add if r not in cur or r in remove]
     new = list(dict.fromkeys(new))
     validate_requires(state, args.id, new)
+    require_because(ws, args.because, "a change to prerequisites")
     item["requires"] = new
     save(ws, state)
-    journal(ws, "requires", args.id, ("+" + ",".join(add) if add else "") + (" -" + ",".join(remove) if remove else ""))
+    journal(ws, "requires", args.id, with_reason(
+        ("+" + ",".join(add) if add else "") + (" -" + ",".join(remove) if remove else ""), args.because))
     print(f"'{args.id}' now requires: {', '.join(new) or 'nothing'}")
 
 
@@ -746,6 +837,20 @@ def variant_due(item: dict) -> bool:
         is_pass(e) and e["hints"] == 0 and not e.get("variant") for e in last)
 
 
+def targeted_misconception(item: dict):
+    """The oldest open misconception of an item that has prompts to make a variant of, or None."""
+    open_misc = [m for m in item.get("misconceptions", []) if not m["resolved"]]
+    if not open_misc or not item.get("prompts"):
+        return None
+    return min(open_misc, key=lambda m: (m["opened"], m["n"]))
+
+
+def misconception_variant_line(item_id: str, ask: int, m: dict) -> str:
+    return (f"ask a variant built so that this belief gives a wrong answer: \"{m['belief']}\" "
+            f"(misconception {m['n']}). Open it with: learnloop start {item_id} --kind retrieval "
+            f"--variant-of {ask} --misconception {m['n']} --task \"<your variant>\"")
+
+
 def ordered_due(state: dict, on: dt.date, required: bool, maintenance=frozenset()) -> list:
     """Due items with DECAYED first, then most overdue first, then by id. Within each of those
     two classes, items in maintenance come after the rest."""
@@ -773,7 +878,10 @@ def cmd_due(args) -> None:
     if args.json:
         print(json.dumps([{"id": i, "title": it["title"], "due": it["srs"]["due"],
                            "lesson": it["lesson"], "prompts": [p["q"] for p in it["prompts"]],
-                           "ask_index": pick_prompt(it), "variant": variant_due(it),
+                           "ask_index": pick_prompt(it),
+                           "variant": variant_due(it) or targeted_misconception(it) is not None,
+                           "misconception": ({"n": m["n"], "belief": m["belief"]}
+                                             if (m := targeted_misconception(it)) else None),
                            "maintenance": i in maint}
                           for i, it in rows], indent=2, ensure_ascii=False))
         return
@@ -803,7 +911,13 @@ def cmd_due(args) -> None:
             print("    (no prompts recorded: ask the learner to explain it from memory)")
             continue
         count = len(it["prompts"])
-        if variant_due(it):
+        targeted = targeted_misconception(it)
+        if targeted:
+            print(f"    ask prompt {ask} of {count} as a variant")
+            print(f"    base Q: {it['prompts'][ask - 1]['q']}")
+            print(f"    {misconception_variant_line(i, ask, targeted)}")
+            others = [p for n, p in enumerate(it["prompts"], 1) if n != ask] if args.all else []
+        elif variant_due(it):
             print(f"    ask prompt {ask} of {count} as a variant")
             print(f"    base Q: {it['prompts'][ask - 1]['q']}")
             print("    ask a variant: same skill, different surface (new numbers, names, context, or the "
@@ -849,6 +963,13 @@ def cmd_start(args) -> None:
             raise Fail(f"--variant-of {args.variant_of} is not a prompt of '{args.id}' "
                        f"(it has {count}: 1 to {count})" if count else
                        f"'{args.id}' has no prompts to make a variant of")
+    if args.misconception is not None:
+        if args.variant_of is None:
+            raise Fail("--misconception needs --variant-of: it marks the variant as built to catch that belief")
+        open_miscs = [m["n"] for m in item.get("misconceptions", []) if not m["resolved"]]
+        if args.misconception not in open_miscs:
+            raise Fail(f"'{args.id}' has no open misconception {args.misconception} "
+                       f"(open: {', '.join(map(str, open_miscs)) or 'none'})")
     failed = (open_att or {}).get("grading", {}).get("verdict") == "fail"
     if open_att and args.replace and failed:
         on = today()
@@ -862,6 +983,8 @@ def cmd_start(args) -> None:
                                  "reasons": grading["reasons"]})
         if open_att.get("variant_of") and kind == "retrieval":
             item["evidence"][-1].update(prompt_index=open_att["variant_of"], variant=True)
+            if open_att.get("misconception"):
+                item["evidence"][-1]["misconception"] = open_att["misconception"]
         if kind == "retrieval" and item.get("srs"):
             reschedule(item["srs"], "again", on)
         journal(ws, "record", args.id, f"{kind}/again, {hints} hint(s), graded by {grading['by']}. {note} "
@@ -872,12 +995,17 @@ def cmd_start(args) -> None:
         item["attempt"]["rubric"] = args.rubric
     if args.variant_of is not None:
         item["attempt"]["variant_of"] = args.variant_of
+    if args.misconception is not None:
+        item["attempt"]["misconception"] = args.misconception
     save(ws, state)
     journal(ws, "start", args.id, f"{args.kind}: {args.task}" + (" [rubric set]" if args.rubric else "")
-            + (f" [variant of prompt {args.variant_of}]" if args.variant_of is not None else ""))
+            + (f" [variant of prompt {args.variant_of}]" if args.variant_of is not None else "")
+            + (f" [targets misconception {args.misconception}]" if args.misconception is not None else ""))
     print(f"attempt open on '{args.id}' ({args.kind}). Log each hint as you give it: learnloop hint {args.id}")
     if args.variant_of is not None:
         print(f"  variant of prompt {args.variant_of}: the grader will judge it against that prompt's reference answer")
+    if args.misconception is not None:
+        print(f"  built to catch misconception {args.misconception}: an answer consistent with that belief is a fail")
 
 
 def cmd_hint(args) -> None:
@@ -938,6 +1066,7 @@ def cmd_record(args) -> None:
         print("note: --override ignored, there is no grading to override", file=sys.stderr)
         override = None
     variant_of = (att or {}).get("variant_of")
+    targeted = (att or {}).get("misconception") if variant_of else None
     prompt_index = None
     if args.prompt is not None and kind != "retrieval":
         raise Fail("--prompt only goes with --kind retrieval")
@@ -971,6 +1100,8 @@ def cmd_record(args) -> None:
         evidence["prompt_index"] = prompt_index
     if variant_of:
         evidence["variant"] = True
+    if targeted:
+        evidence["misconception"] = targeted
     item["evidence"].append(evidence)
     maintained = False
     placed = was_planned and gates(item, required, as_taught=True)["independent"]
@@ -988,7 +1119,8 @@ def cmd_record(args) -> None:
     save(ws, state)
     tag = f", graded by {graded_by}" + (f" (overridden: {override})" if overridden else "")
     journal(ws, "record", args.id, f"{kind}/{args.grade}, {hints} hint(s){tag}. {note}"
-            + (f" [variant of prompt {variant_of}]" if variant_of else ""))
+            + (f" [variant of prompt {variant_of}]" if variant_of else "")
+            + (f" [targets misconception {targeted}]" if targeted else ""))
     g = gates(item, required)
     change = f"{before} -> {g['level']}" if before != g["level"] else g["level"]
     after = f"next review {item['srs']['due']}" if item.get("srs") else "still planned, evidence kept"
@@ -1004,6 +1136,10 @@ def cmd_record(args) -> None:
               f"so it does not count toward the gates", file=sys.stderr)
     for n in g["needs"]:
         print(f"  still needs: {n}")
+    if (targeted and is_pass(evidence) and hints == 0
+            and any(m["n"] == targeted and not m["resolved"] for m in item.get("misconceptions", []))):
+        print(f"this is observed evidence against misconception {targeted}. If the learner was not prompted, "
+              f"resolve it: learnloop misconception resolve {args.id} {targeted} --note \"..\"")
 
 
 # ------------------------------------------------------- submit / grade / config
@@ -1108,6 +1244,11 @@ def packet_inputs(item: dict) -> tuple:
             raise Fail("this attempt has no rubric. Only a retrieval attempt can fall back to the item's "
                        "prompts. Open the attempt again with `learnloop start <id> --kind .. --task .. "
                        "--rubric \"<what a correct answer must show>\" --replace` before the learner answers")
+    if att.get("misconception") and variant_of:
+        belief = next((m["belief"] for m in item.get("misconceptions", []) if m["n"] == att["misconception"]), None)
+        if belief:
+            rubric += (f"\nThe task was built to catch this wrong belief: \"{belief}\". "
+                       "An answer consistent with that belief is a fail.")
     return task, rubric, answer
 
 
@@ -1450,6 +1591,8 @@ def cmd_next(args) -> None:
     cache = {}
     for r in data["ready"]:
         r["sources"] = linked_sources(ws, state["items"][r["id"]], cache)
+    deadlines = behind_targets(ws, state)
+    data["deadlines"] = [pace_line(r) for r in deadlines]
     if args.json:
         print(json.dumps(data, indent=2, ensure_ascii=False))
         return
@@ -1464,6 +1607,7 @@ def cmd_next(args) -> None:
         out.append("")
     if data["empty"]:
         out.append("The map is empty: nothing is planned. Propose one from the mission with `learnloop plan`.")
+        out += data["deadlines"]
         print("\n".join(out))
         return
     out.append("## Ready")
@@ -1484,6 +1628,9 @@ def cmd_next(args) -> None:
     if ready:
         out.append("")
         out += ready_lines(ready)
+    if data["deadlines"]:
+        out.append("")
+        out += data["deadlines"]
     print("\n".join(out))
 
 
@@ -1560,15 +1707,28 @@ def cmd_resume(args) -> None:
     on = today()
     items = state["items"]
     required = grader_required(ws)
+    register_workspace(ws)
     closed = close_stale_attempts(ws, state, on)
     out = [f"Stage: {stage_data(ws, state)['stage']}"] + closed
     out += [f"# learnloop resume ({on})", f"workspace: {ws}", ""]
 
     mission = mission_summary(ws)
     out += ["## Mission", mission or "MISSION.md is missing or empty. Interview the learner before teaching.", ""]
-    facts = load_context(ws)["facts"]
+    facts = context_of_kind(ws, "fact")
     if facts:
         out += [f"Learner context: {len(facts)} fact(s) recorded. List them with `learnloop context list`.", ""]
+    prefs = context_of_kind(ws, "preference")
+    if prefs:
+        out += ["## Teaching preferences", "How the learner wants to be taught. Follow them."]
+        out += [f"- {f['fact']}" for f in prefs] + [""]
+    changed = last_session_changes(ws, on)
+    if changed:
+        out += ["## Changed last session"]
+        shown = changed if len(changed) <= MAX_CHANGE_LINES else changed[:MAX_CHANGE_LINES - 1]
+        out += [change_line(c) for c in shown]
+        if len(shown) < len(changed):
+            out.append(f"+{len(changed) - len(shown)} more: learnloop changes --since {changed[0]['date']}")
+        out.append("")
     out += ["## Rules", RESUME_RULES]
     if not required:
         out.append(NO_GRADER_NOTICE)
@@ -1681,7 +1841,13 @@ def load_context(ws: Path) -> dict:
     if not (isinstance(data, dict) and isinstance(data.get("facts"), list)):
         raise Fail(f"{CONTEXT_REL} must hold an object with a 'facts' list")
     data["next"] = max(int(data.get("next") or 1), max((f["n"] for f in data["facts"]), default=0) + 1)
+    for f in data["facts"]:
+        f["kind"] = f.get("kind") if f.get("kind") in CONTEXT_KINDS else "fact"  # old entries are facts
     return data
+
+
+def context_of_kind(ws: Path, kind: str) -> list:
+    return [f for f in load_context(ws)["facts"] if f["kind"] == kind]
 
 
 def save_context(ws: Path, ctx: dict) -> None:
@@ -1702,18 +1868,19 @@ def cmd_context(args) -> None:
             print("no context recorded (learnloop context add \"<fact the learner stated>\")")
             return
         for f in ctx["facts"]:
-            print(f"{f['n']}. {f['fact']} (recorded {f['date']})")
+            print(f"{f['n']}. {f['fact']} ({f['kind']}, recorded {f['date']})")
         return
     if args.xcmd == "add":
         fact = " ".join(args.fact.split())
         if not fact:
             raise Fail("the fact is empty; record what the learner stated about themselves or their environment")
+        kind = args.kind or "fact"
         n = ctx["next"]
-        ctx["facts"].append({"n": n, "fact": fact, "date": today().isoformat()})
+        ctx["facts"].append({"n": n, "fact": fact, "date": today().isoformat(), "kind": kind})
         ctx["next"] = n + 1
         save_context(ws, ctx)
-        journal(ws, "context", "", f"#{n}: {fact}")
-        print(f"context {n} recorded")
+        journal(ws, "context", "", f"#{n}: {fact}" if kind == "fact" else f"#{n} ({kind}): {fact}")
+        print(f"context {n} recorded" + ("" if kind == "fact" else f" as a {kind}"))
         return
     found = next((f for f in ctx["facts"] if f["n"] == args.n), None)
     if not found:
@@ -1810,10 +1977,60 @@ def target_standing(state: dict, tid: str, target: dict, grader_req: bool) -> di
         status = "ready"
     else:
         status = "open"
+    left = sum(1 for r in everything if not r["met"])
     return {"id": tid, "title": target["title"], "level": level, "status": status,
             "graduated": graduated, "met": sum(r["met"] for r in rows), "total": len(rows),
-            "items": rows, "capstone": cap, "slipped": slipped, "forced": target.get("forced"), "missing": [] if status != "open" else missing}
+            "items": rows, "capstone": cap, "slipped": slipped, "forced": target.get("forced"), "missing": [] if status != "open" else missing,
+            **target_pace(target, left, today())}
 
+
+def target_pace(target: dict, left: int, on: dt.date) -> dict:
+    """deadline, items_left, days_left and pace for a target. One item a day is the pace assumed:
+    `behind` when more items are left than days (and the deadline has not passed), `overdue` when it has.
+    A target with no deadline, or one already graduated, has no pace."""
+    out = {"deadline": target.get("deadline"), "items_left": None, "days_left": None, "pace": None}
+    if not out["deadline"] or target.get("graduated"):
+        return out
+    try:
+        days = (dt.date.fromisoformat(out["deadline"]) - on).days
+    except ValueError:
+        return out
+    out.update(items_left=left, days_left=days,
+               pace="overdue" if days < 0 else "behind" if left > days else "on-track")
+    return out
+
+
+def pace_phrase(st: dict) -> str:
+    if st["pace"] == "overdue":
+        return f"{st['items_left']} item(s) left, the deadline passed {-st['days_left']} day(s) ago"
+    return f"{st['items_left']} item(s) left, {st['days_left']} day(s) left"
+
+
+def pace_line(st: dict) -> str:
+    return f"Deadline: target {st['id']} is {st['pace']}: {pace_phrase(st)} (deadline {st['deadline']})"
+
+
+def deadline_summary(st: dict) -> str:
+    """What `target show` and `target list` say about a target's deadline, or ''."""
+    if not st["deadline"]:
+        return ""
+    if st["pace"]:
+        return f"deadline {st['deadline']}: {pace_phrase(st)} ({st['pace']})"
+    if st["graduated"]:
+        return f"deadline {st['deadline']}: {deadline_outcome(st['graduated'], st['deadline'])}"
+    return f"deadline {st['deadline']}"
+
+
+def deadline_outcome(graduated: str, deadline: str) -> str:
+    late = (dt.date.fromisoformat(graduated) - dt.date.fromisoformat(deadline)).days
+    return "met" if late <= 0 else f"missed by {late} day(s)"
+
+
+def behind_targets(ws: Path, state: dict) -> list:
+    """Standings of the targets that are behind or overdue."""
+    required = grader_required(ws)
+    rows = [target_standing(state, tid, t, required) for tid, t in sorted(load_targets(ws).items())]
+    return [r for r in rows if r["pace"] in ("behind", "overdue")]
 
 def status_label(st: dict) -> str:
     if st["status"] == "graduated" and st.get("forced"):
@@ -1856,8 +2073,9 @@ def cmd_target(args) -> None:
             cap = ""
             if r["capstone"]:
                 cap = f"; capstone {r['capstone']['id']} {'met' if r['capstone']['met'] else 'not met'}"
+            when = f"; {deadline_summary(r)}" if r["deadline"] else ""
             print(f"{r['id'].ljust(width)}  {status_label(r)}  {r['met']}/{r['total']} items at {r['level']}{cap}"
-                  f"  {r['title']}")
+                  f"{when}  {r['title']}")
         for tid in empty:
             print(f"warning: target '{tid}' has no items (learnloop target link {tid} --add <ids>)")
         if unlinked:
@@ -1868,6 +2086,8 @@ def cmd_target(args) -> None:
         print(f"{st['id']}: {st['title']}")
         print(f"status: {status_label(st)}" + (f" (graduated {st['graduated']})" if st["graduated"] else ""))
         print(f"required level: {st['level']}; {st['met']}/{st['total']} items met")
+        if st["deadline"]:
+            print(deadline_summary(st))
         for r in st["items"]:
             flag = " DECAYED" if r["decayed"] else ""
             print(f"- {r['id']}: {r['level']}{flag}" + (" (met)" if r["met"] else ""))
@@ -1885,7 +2105,7 @@ def cmd_target(args) -> None:
         get_target(targets, args.id)
         del targets[args.id]
         save_targets(ws, targets)
-        journal(ws, "target", args.id, "removed")
+        journal(ws, "target", args.id, with_reason("removed", args.because))
         print(f"target '{args.id}' removed")
         return
 
@@ -1904,22 +2124,32 @@ def cmd_target(args) -> None:
         check_items(ids)
         if args.capstone:
             get_item(state, args.capstone)
+        deadline = parse_date(args.deadline, "--deadline").isoformat() if args.deadline else None
         targets[args.id] = {"title": args.title.strip(), "items": ids, "level": args.level or "independent",
                             "capstone": args.capstone or None, "created": today().isoformat(),
                             "graduated": None}
+        if deadline:
+            targets[args.id]["deadline"] = deadline
         save_targets(ws, targets)
-        journal(ws, "target", args.id, f"added: {args.title.strip()} ({len(ids)} item(s))")
+        journal(ws, "target", args.id, with_reason(
+            f"added: {args.title.strip()} ({len(ids)} item(s))" + (f" deadline {deadline}" if deadline else ""),
+            args.because))
         print(f"target '{args.id}' added with {len(ids)} item(s) at {targets[args.id]['level']}"
-              + (f", capstone {args.capstone}" if args.capstone else ""))
+              + (f", capstone {args.capstone}" if args.capstone else "")
+              + (f", deadline {deadline}" if deadline else ""))
         return
     # link
     t = get_target(targets, args.id)
     add, remove = split_ids(args.add), split_ids(args.remove)
     if args.capstone and args.no_capstone:
         raise Fail("--capstone and --no-capstone contradict each other")
-    if not (add or remove or args.level or args.capstone or args.no_capstone):
+    if args.deadline and args.no_deadline:
+        raise Fail("--deadline and --no-deadline contradict each other")
+    deadline = parse_date(args.deadline, "--deadline").isoformat() if args.deadline else None
+    if not (add or remove or args.level or args.capstone or args.no_capstone or deadline or args.no_deadline):
         print(f"'{args.id}' links: {', '.join(t['items']) or 'no items'} (level {t['level']}"
-              + (f", capstone {t['capstone']}" if t.get("capstone") else "") + ")")
+              + (f", capstone {t['capstone']}" if t.get("capstone") else "")
+              + (f", deadline {t['deadline']}" if t.get("deadline") else "") + ")")
         return
     check_items(add)
     for r in remove:
@@ -1930,15 +2160,23 @@ def cmd_target(args) -> None:
         t["capstone"] = args.capstone
     if args.no_capstone:
         t["capstone"] = None
+    require_because(ws, args.because, "a change to a target")
     if args.level:
         t["level"] = args.level
+    if deadline:
+        t["deadline"] = deadline
+    if args.no_deadline:
+        t.pop("deadline", None)
     t["items"] = list(dict.fromkeys([i for i in t["items"] if i not in remove] + add))
     save_targets(ws, targets)
-    journal(ws, "target", args.id, ("+" + ",".join(add) if add else "") + (" -" + ",".join(remove) if remove else "")
-            + (f" level {args.level}" if args.level else "")
-            + (f" capstone {args.capstone}" if args.capstone else "") + (" no capstone" if args.no_capstone else ""))
+    journal(ws, "target", args.id, with_reason(
+        ("+" + ",".join(add) if add else "") + (" -" + ",".join(remove) if remove else "")
+        + (f" level {args.level}" if args.level else "")
+        + (f" capstone {args.capstone}" if args.capstone else "") + (" no capstone" if args.no_capstone else "")
+        + (f" deadline {deadline}" if deadline else "") + (" no deadline" if args.no_deadline else ""), args.because))
     print(f"target '{args.id}' now links: {', '.join(t['items']) or 'no items'} (level {t['level']}"
-          + (f", capstone {t['capstone']}" if t.get("capstone") else "") + ")")
+          + (f", capstone {t['capstone']}" if t.get("capstone") else "")
+          + (f", deadline {t['deadline']}" if t.get("deadline") else "") + ")")
 
 
 # ----------------------------------------------------------------- graduation
@@ -1968,7 +2206,10 @@ def graduation_report(state: dict, tid: str, target: dict, on: dt.date, grader_r
     level = target.get("level", "independent")
     items = state["items"]
     lines = [f"# Graduation: {target['title']}", "", f"- Target: `{tid}`", f"- Graduated: {on.isoformat()}",
-             f"- Required level: {level}", "", "## Items", ""]
+             f"- Required level: {level}"]
+    if target.get("deadline"):
+        lines.append(f"- Deadline: {target['deadline']}, {deadline_outcome(on.isoformat(), target['deadline'])}")
+    lines += ["", "## Items", ""]
 
     def describe(item_id: str, need_level: str) -> list:
         it = items[item_id]
@@ -2053,6 +2294,8 @@ def cmd_graduate(args) -> int:
         print(f"graduated '{args.id}' on {on.isoformat()}"
               + (f", forced with {len(forced['missing'])} condition(s) not met" if forced else ""))
         print(f"report: {rel}")
+        if target.get("deadline"):
+            print(f"deadline {target['deadline']}: {deadline_outcome(on.isoformat(), target['deadline'])}")
         print(f"maintenance: {len(pushed)} item(s) pushed out to {days} days"
               + (f" ({', '.join(pushed)})" if pushed else ""))
         return 0
@@ -2109,7 +2352,8 @@ def stage_data(ws: Path, state: dict) -> dict:
     on = today()
     ready = ready_targets(ws, state)
     targets = load_targets(ws)
-    base = {"ready_targets": ready, "missing": [], "advice": [], "reasons": []}
+    base = {"ready_targets": ready, "missing": [], "advice": [], "reasons": [],
+            "deadlines": [pace_line(r) for r in behind_targets(ws, state)]}
     has_mission = (ws / "MISSION.md").is_file()
     checklist = [
         (has_mission, "MISSION.md exists", "MISSION.md is missing",
@@ -2183,6 +2427,8 @@ def cmd_stage(args) -> None:
         for a in data["advice"]:
             print(f"advice: {a}")
     for line in ready_lines(data["ready_targets"]):
+        print(line)
+    for line in data["deadlines"]:
         print(line)
 
 
@@ -3073,11 +3319,15 @@ def lint_examples(page, add, ws: Path, cache: dict) -> None:
                                                 'list of context ids, such as "1,3"')
             else:
                 if known is None:
-                    known = {f["n"] for f in load_context(ws)["facts"]}
+                    known = {f["n"]: f["kind"] for f in load_context(ws)["facts"]}
                 for t in ids:
                     if int(t) not in known:
                         add("error", "example-context", f"{who}: data-context names context {t}, which is "
                                                         "not recorded (learnloop context list)")
+                    elif known[int(t)] != "fact":
+                        add("error", "example-context", f"{who}: data-context names context {t}, a {known[int(t)]}: "
+                                                        "a preference says how to teach, so an example may not "
+                                                        "state it as a fact about the learner")
         elif scenario == "source":
             if not SOURCE_REF_RE.search(text + " " + " ".join(ex["hrefs"])):
                 add("error", "example-source", f'{who}: data-scenario="source" needs a '
@@ -3678,6 +3928,396 @@ def cmd_retro(args) -> None:
         print("wrote RETRO.md", file=sys.stderr if args.json else sys.stdout)
 
 
+# -------------------------------------------------------------------- changes
+
+CHANGE_VERBS = {"plan": "planned", "requires": "prerequisites of", "prepare": "prepared a lesson for",
+                "add": "taught", "target": "target"}
+FORCED_RE = re.compile(r"^FORCED \((.*?)\): (.*)$", re.S)
+NUMBERED_RE = re.compile(r"^#(\d+): (.*)$", re.S)
+
+
+def change_of(e: dict):
+    """(what changed, reason or None) for a journal entry that changed the learner's path, else None."""
+    ev, item, text = e["event"], e["item"], e["text"]
+    if ev not in CHANGE_EVENTS:
+        return None
+    body, reason = split_reason(text)
+    if ev == "assume":
+        return (f"assume cleared on {item}", None) if body == "cleared" else (f"assumed {item}", body or None)
+    if ev == "placement":
+        return "placement skipped", (body.partition("skipped: ")[2] or None)
+    if ev == "graduate":
+        m = FORCED_RE.match(body)
+        return (f"graduated target {item} by the learner's decision: {m.group(2)}", m.group(1)) if m \
+            else (f"graduated target {item}: {body}", None)
+    if ev == "misconception":
+        return f"misconception recorded on {item} {body}", None
+    if ev == "resolved":
+        m = NUMBERED_RE.match(body)
+        return (f"misconception {m.group(1)} of {item} resolved", m.group(2)) if m \
+            else (f"misconception resolved on {item}: {body}", None)
+    if ev == "source":
+        return (f"source {item}: {body}", None) if body.split(" ")[0] in ("link", "unlink") else None
+    return f"{CHANGE_VERBS[ev]} {item}: {body}", reason
+
+
+def changes_since(ws: Path, since: str) -> list:
+    """Path-changing journal events dated `since` or later, oldest first."""
+    out = []
+    for e in read_journal(ws):
+        found = change_of(e) if e["date"] >= since else None
+        if found:
+            out.append({"date": e["date"], "time": e["time"], "event": e["event"], "item": e["item"],
+                        "what": found[0], "reason": found[1]})
+    return out
+
+
+def change_line(c: dict) -> str:
+    return f"- {c['date']} {c['what']}; " + (f"because: {c['reason']}" if c["reason"] else "no reason recorded")
+
+
+def last_session_changes(ws: Path, on: dt.date) -> list:
+    """The changes recorded on the most recent day before `on` that had any."""
+    earlier = [c for c in changes_since(ws, "0000-00-00") if c["date"] < on.isoformat()]
+    return [c for c in earlier if c["date"] == earlier[-1]["date"]] if earlier else []
+
+
+def cmd_changes(args) -> None:
+    ws = find_workspace(Path.cwd())
+    since = parse_date(args.since, "--since").isoformat() if args.since else today().isoformat()
+    rows = changes_since(ws, since)
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return
+    if not rows:
+        print(f"no changes since {since}")
+        return
+    for c in rows:
+        print(change_line(c))
+
+
+# ----------------------------------------------------- registry, today, notify
+
+def mission_title(ws: Path) -> str:
+    """The first heading of MISSION.md without its `Mission:` prefix, or ''."""
+    path = ws / "MISSION.md"
+    if not path.is_file():
+        return ""
+    for ln in path.read_text(errors="replace").splitlines():
+        if ln.startswith("#"):
+            return re.sub(r"^mission:\s*", "", ln.lstrip("#").strip(), flags=re.I).strip()
+    return ""
+
+
+def workspace_label(ws: Path) -> str:
+    return mission_title(ws) or ws.name
+
+
+def cmd_workspaces(args) -> None:
+    sub = args.wcmd
+    if sub == "add":
+        path = Path(args.path).expanduser().resolve()
+        if not (path / STATE_REL).is_file():
+            raise Fail(f"{path} is not a teaching workspace (no {STATE_REL})")
+        print(f"registered {path}" if registry_add(path) else f"{path} is already registered")
+        return
+    rows = load_registry()
+    if sub == "remove":
+        path = str(Path(args.path).expanduser().resolve())
+        kept = [r for r in rows if r["path"] != path]
+        if len(kept) == len(rows):
+            raise Fail(f"{path} is not registered (learnloop workspaces list)")
+        save_registry(kept)
+        print(f"removed {path}")
+        return
+    if sub == "prune":
+        kept = [r for r in rows if Path(r["path"]).is_dir()]
+        gone = [r["path"] for r in rows if r not in kept]
+        if gone:
+            save_registry(kept)
+        for g in gone:
+            print(f"dropped {g}")
+        print(f"pruned {len(gone)} workspace(s), {len(kept)} left")
+        return
+    out = []
+    for r in rows:
+        p = Path(r["path"])
+        out.append({"path": r["path"], "title": mission_title(p) if p.is_dir() else "",
+                    "exists": p.is_dir(), "added": r.get("added")})
+    if args.json:
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return
+    if not out:
+        print("no workspaces registered (learnloop init, or learnloop workspaces add <path>)")
+        return
+    for r in out:
+        print(f"{r['path']}  {r['title'] or '(no mission title)'}" + ("" if r["exists"] else "  [missing: workspaces prune]"))
+
+
+def registered_workspaces() -> tuple:
+    """(paths, skipped rows): the registered directories that exist and hold a workspace, and one row for each
+    that exists but no longer does. Directories that are gone are ignored; `workspaces prune` drops them."""
+    found, skipped = [], []
+    for r in load_registry():
+        p = Path(r["path"])
+        if not p.is_dir():
+            continue
+        if not (p / STATE_REL).is_file():
+            skipped.append({"path": r["path"], "reason": f"{STATE_REL} is missing"})
+        else:
+            found.append(p)
+    return found, skipped
+
+
+def today_workspace(ws: Path, on: dt.date) -> dict:
+    """What there is to do, what was done and what was missed in one workspace. Reads only: it closes no
+    attempt and writes no journal entry."""
+    state = load(ws)
+    required = grader_required(ws)
+    day = on.isoformat()
+    items = state["items"]
+    due = due_items(state, on)
+    nxt = next_data(state, required)
+    first = next((dict(kind=kind, id=r["id"], title=r["title"]) for kind, rows in
+                  (("repair", nxt["repair"]), ("assess", nxt["assess"]), ("learn", nxt["ready"])) for r in rows[:1]),
+                 None)
+    schedule = sorted(it["srs"]["due"] for it in items.values() if not is_planned(it))
+    passed = failed = 0
+    attempts = {}
+    for it in items.values():
+        for e in it["evidence"]:
+            if e["date"] != day:
+                continue
+            if e["kind"] == "retrieval":
+                passed, failed = passed + is_pass(e), failed + (not is_pass(e))
+            else:
+                attempts[e["kind"]] = attempts.get(e["kind"], 0) + 1
+    today_events = [e for e in read_journal(ws) if e["date"] == day]
+    missed = []
+    for i, it in sorted(items.items()):
+        if is_planned(it) or it["srs"]["due"] >= day:
+            continue
+        if any(e["kind"] == "retrieval" and e["date"] >= it["srs"]["due"] for e in it["evidence"]):
+            continue
+        missed.append({"id": i, "title": it["title"],
+                       "days_overdue": (on - dt.date.fromisoformat(it["srs"]["due"])).days})
+    missed.sort(key=lambda m: (-m["days_overdue"], m["id"]))
+    return {"path": str(ws), "label": workspace_label(ws),
+            "due": len(due), "minutes": len(due) * REVIEW_MINUTES,
+            "decayed": sum(1 for _, it in due if gates(it, required)["decayed"]),
+            "next": first, "next_review": schedule[0] if schedule else None,
+            "done": {"reviews_passed": passed, "reviews_failed": failed, "attempts": attempts,
+                     "lessons": [e["item"] for e in today_events if e["event"] == "add"],
+                     "graduated": [e["item"] for e in today_events if e["event"] == "graduate"]},
+            "missed_total": len(missed), "missed": missed[:MAX_MISSED_LISTED],
+            "deadlines": [{k: r[k] for k in ("id", "title", "deadline", "items_left", "days_left", "pace")}
+                          | {"line": pace_line(r)} for r in behind_targets(ws, state)]}
+
+
+def today_data(on: dt.date) -> dict:
+    workspaces, found_skipped = [], []
+    paths, skipped = registered_workspaces()
+    for p in paths:
+        try:
+            workspaces.append(today_workspace(p, on))
+        except Exception as e:  # noqa: BLE001 - one broken workspace must not hide the others
+            found_skipped.append({"path": str(p), "reason": str(e) if isinstance(e, Fail) else f"{type(e).__name__}: {e}"})
+    data = {"date": on.isoformat(), "workspaces": workspaces, "skipped": skipped + found_skipped}
+    data["line"] = today_line(data)
+    return data
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def today_line(data: dict) -> str:
+    """One line for a notification, or '' when nothing is due, missed or behind."""
+    ws = data["workspaces"]
+    parts = []
+    due = [w for w in ws if w["due"]]
+    total = sum(w["due"] for w in due)
+    if total:
+        per = ", ".join(f"{w['label']} {w['due']}" for w in sorted(due, key=lambda w: (-w["due"], w["label"])))
+        parts.append(f"{plural(total, 'review')} due (~{total * REVIEW_MINUTES} min): {per}")
+    missed = sum(w["missed_total"] for w in ws)
+    if missed:
+        parts.append(f"{missed} missed")
+    pace = [d["pace"] for w in ws for d in w["deadlines"]]
+    for kind in ("behind", "overdue"):
+        if kind in pace:
+            parts.append(f"{plural(pace.count(kind), 'target')} {kind}")
+    return " · ".join(parts)
+
+
+def today_text(data: dict) -> str:
+    ws = data["workspaces"]
+    todo, done, missed, deadlines = [], [], [], []
+    for w in ws:
+        if w["due"] or w["next"]:
+            head = (f"{plural(w['due'], 'review')} due (~{w['minutes']} min)" + (f", {w['decayed']} DECAYED" if w["decayed"] else "")
+                    if w["due"] else "nothing due" + (f", next review {w['next_review']}" if w["next_review"] else ""))
+            nxt = w["next"]
+            more = f"; next: {nxt['kind']} {nxt['id']} ({nxt['title']})" if nxt else ""
+            todo.append(f"- {w['label']}: {head}{more}")
+        d = w["done"]
+        bits = []
+        if d["reviews_passed"] or d["reviews_failed"]:
+            bits.append(f"{d['reviews_passed']} review(s) passed, {d['reviews_failed']} failed")
+        if d["attempts"]:
+            bits.append("attempts: " + ", ".join(f"{k} {n}" for k, n in sorted(d["attempts"].items())))
+        if d["lessons"]:
+            bits.append("lessons delivered: " + ", ".join(d["lessons"]))
+        if d["graduated"]:
+            bits.append("graduated: " + ", ".join(d["graduated"]))
+        if bits:
+            done.append(f"- {w['label']}: " + "; ".join(bits))
+        if w["missed"]:
+            listed = ", ".join(f"{m['id']} ({m['days_overdue']}d overdue)" for m in w["missed"])
+            rest = w["missed_total"] - len(w["missed"])
+            missed.append(f"- {w['label']}: {listed}" + (f", +{rest} more" if rest else ""))
+        deadlines += [f"- {w['label']}: {d['line']}" for d in w["deadlines"]]
+    out = []
+    for heading, rows in (("To do", todo), ("Done today", done), ("Missed", missed), ("Deadlines", deadlines)):
+        if rows:
+            out += [heading] + rows + [""]
+    if not out:
+        out = ["nothing to do today", ""]
+    out += [f"skipped {s['path']}: {s['reason']}" for s in data["skipped"]]
+    return "\n".join(out).rstrip("\n")
+
+
+def cmd_today(args) -> None:
+    data = today_data(today())
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    elif args.line:
+        if data["line"]:
+            print(data["line"])
+    else:
+        print(f"Today {data['date']}\n")
+        print(today_text(data))
+
+
+def notify_command(line: str, platform: str = "", which=shutil.which):
+    """The argv that delivers `line`, or None when it can only be printed. Arguments are always a list,
+    never a shell string."""
+    env = os.environ.get("LEARNLOOP_NOTIFY_CMD", "").strip()
+    if env:
+        try:
+            argv = shlex.split(env)
+        except ValueError as e:
+            raise Fail(f"LEARNLOOP_NOTIFY_CMD cannot be split into arguments: {e}")
+        if not argv:
+            raise Fail("LEARNLOOP_NOTIFY_CMD is empty")
+        return argv + [line]
+    if (platform or sys.platform) == "darwin":
+        safe = line.replace("\\", "\\\\").replace('"', '\\"')
+        return ["osascript", "-e", f'display notification "{safe}" with title "learnloop"']
+    if which("notify-send"):
+        return ["notify-send", "learnloop", line]
+    return None
+
+
+def cmd_notify(args) -> None:
+    line = today_data(today())["line"]
+    if not line:
+        return
+    argv = notify_command(line)
+    if args.dry_run:
+        print(f"would run: {shlex.join(argv)}" if argv else f"would print: {line}")
+        return
+    if argv is None:
+        print(line)
+        return
+    try:
+        r = subprocess.run(argv, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(line)
+        raise Fail(f"could not send the notification with {argv[0]}: {e}")
+    if r.returncode != 0:
+        print(line)
+        raise Fail(f"{argv[0]} exited with status {r.returncode}")
+
+
+# ----------------------------------------------------------------- transcript
+
+def item_proof(item: dict, required: bool) -> dict:
+    """Which kinds of evidence one item holds, as booleans."""
+    ev = item["evidence"]
+    on = independent_pass_date(item, required)
+    floor = (dt.date.fromisoformat(on) + dt.timedelta(days=RETENTION_DAYS)).isoformat() if on else None
+    return {"graded": any(e["kind"] == "independent" and is_pass(e) and e["hints"] <= MAX_HINTS_INDEPENDENT
+                          and e.get("graded_by", "teacher") != "teacher" for e in ev),
+            "transfer": any(e["kind"] == "transfer" and is_pass(e) and e["hints"] <= MAX_HINTS_INDEPENDENT
+                            and evidence_counts(e, required) for e in ev),
+            "retained": bool(on) and any(e["kind"] == "retrieval" and e["date"] >= floor and is_pass(e)
+                                         and e["hints"] == 0 for e in ev)}
+
+
+def transcript_data(on: dt.date) -> dict:
+    workspaces, progress, skipped = [], [], []
+    paths, skipped = registered_workspaces()
+    for p in paths:
+        try:
+            state, required, targets = load(p), grader_required(p), load_targets(p)
+            done = []
+            for tid, t in sorted(targets.items()):
+                st = target_standing(state, tid, t, required)
+                if st["status"] != "graduated":
+                    progress.append({"workspace": workspace_label(p), "id": tid, "title": st["title"],
+                                     "met": st["met"], "total": st["total"]})
+                    continue
+                ids = [i for i in dict.fromkeys([*t.get("items", []), *([t["capstone"]] if t.get("capstone") else [])])
+                       if i in state["items"]]
+                proofs = [item_proof(state["items"][i], required) for i in ids]
+                done.append({"id": tid, "title": st["title"], "graduated": st["graduated"],
+                             "by_own_decision": bool(st["forced"]), "items": len(ids),
+                             "independent_graded": sum(x["graded"] for x in proofs),
+                             "transfer": sum(x["transfer"] for x in proofs),
+                             "retained": sum(x["retained"] for x in proofs), "slipped": len(st["slipped"])})
+            if done:
+                workspaces.append({"path": str(p), "mission": workspace_label(p), "targets": done})
+        except Exception as e:  # noqa: BLE001 - one broken workspace must not hide the others
+            skipped.append({"path": str(p), "reason": str(e) if isinstance(e, Fail) else f"{type(e).__name__}: {e}"})
+    return {"date": on.isoformat(), "workspaces": workspaces, "in_progress": progress, "skipped": skipped}
+
+
+def transcript_text(d: dict) -> str:
+    out = [f"# Transcript ({d['date']})", ""]
+    if not d["workspaces"]:
+        out += ["No target has graduated yet.", ""]
+    for w in d["workspaces"]:
+        out += [f"## {w['mission']}", ""]
+        for t in w["targets"]:
+            n = t["items"]
+            out.append(f"- {t['title']}: graduated {t['graduated']}" + (", by own decision" if t["by_own_decision"] else "")
+                       + f". Of {plural(n, 'item')}: {t['independent_graded']} independent pass(es) judged by a grader, "
+                         f"{t['transfer']} transfer pass(es), {t['retained']} retained after a delayed retrieval, "
+                         f"{t['slipped']} currently slipped")
+        out.append("")
+    if d["in_progress"]:
+        out += ["## In progress", ""]
+        out += [f"- {r['workspace']}: {r['title']}, {r['met']}/{r['total']} items" for r in d["in_progress"]]
+        out.append("")
+    out += [f"skipped {s['path']}: {s['reason']}" for s in d["skipped"]]
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def cmd_transcript(args) -> None:
+    data = transcript_data(today())
+    text = transcript_text(data)
+    print(json.dumps(data, indent=2, ensure_ascii=False) if args.json else text.rstrip("\n"))
+    if args.write:
+        path = home_dir() / TRANSCRIPT_FILE
+        try:
+            home_dir().mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        except OSError as e:
+            raise Fail(f"cannot write {path}: {e}")
+        print(f"wrote {path}", file=sys.stderr if args.json else sys.stdout)
+
+
 # ----------------------------------------------------------------------- main
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3712,12 +4352,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--requires", help="comma-separated ids of prerequisite items")
     s.add_argument("--why", help="how this item serves the mission")
     s.add_argument("--sources", help="comma-separated slugs of the sources that cover this item")
+    s.add_argument("--because", help="why the path changes; required once the first lesson has been delivered")
     s.set_defaults(fn=cmd_plan)
 
     s = sub.add_parser("requires", help="show or edit the prerequisites of an item")
     s.add_argument("id")
     s.add_argument("--add", help="comma-separated ids to add")
     s.add_argument("--remove", help="comma-separated ids to remove")
+    s.add_argument("--because", help="why the path changes; required once the first lesson has been delivered")
     s.set_defaults(fn=cmd_requires)
 
     s = sub.add_parser("assume", help="take a planned item as already known, without evidence")
@@ -3765,6 +4407,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--rubric", help="what a correct answer must show; fixed now so it cannot be fitted to the answer")
     s.add_argument("--variant-of", type=int, metavar="N",
                    help="with --kind retrieval: the task is a variant of the item's prompt N (1-based)")
+    s.add_argument("--misconception", type=int, metavar="K",
+                   help="with --variant-of: the variant is built so that open misconception K gives a wrong answer")
     s.set_defaults(fn=cmd_start)
 
     s = sub.add_parser("hint", help="log one hint at the moment it is given")
@@ -3883,6 +4527,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--items", help="comma-separated ids of the items that serve it")
     c.add_argument("--level", choices=TARGET_LEVELS, help="level every linked item must reach (default independent)")
     c.add_argument("--capstone", help="id of the item that is the target's capstone task")
+    c.add_argument("--deadline", metavar="YYYY-MM-DD", help="the date the learner wants to be done by")
+    c.add_argument("--because", help="why this target exists (recorded in the journal)")
     c = ts.add_parser("link", help="change a target's items, level or capstone")
     c.add_argument("id")
     c.add_argument("--add", help="comma-separated ids to link")
@@ -3890,12 +4536,16 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--level", choices=TARGET_LEVELS)
     c.add_argument("--capstone")
     c.add_argument("--no-capstone", action="store_true", help="remove the capstone")
+    c.add_argument("--deadline", metavar="YYYY-MM-DD", help="set the date the learner wants to be done by")
+    c.add_argument("--no-deadline", action="store_true", help="remove the deadline")
+    c.add_argument("--because", help="why the path changes; required for a change once the first lesson has been delivered")
     c = ts.add_parser("list", help="every target with its status and counts")
     c.add_argument("--json", action="store_true")
     c = ts.add_parser("show", help="one target: each item's level and what it still needs")
     c.add_argument("id")
     c = ts.add_parser("remove", help="delete a target")
     c.add_argument("id")
+    c.add_argument("--because", help="why the target is removed (recorded in the journal)")
     s.set_defaults(fn=cmd_target)
 
     s = sub.add_parser("graduate", help="report on every target, or graduate one that is ready")
@@ -3907,8 +4557,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("context", help="facts the learner stated about themselves or their environment")
     xs = s.add_subparsers(dest="xcmd", required=True)
-    c = xs.add_parser("add", help="record one stated fact")
+    c = xs.add_parser("add", help="record one stated fact or teaching preference")
     c.add_argument("fact")
+    c.add_argument("--kind", choices=CONTEXT_KINDS,
+                   help="fact (default): something true of the learner; preference: how they want to be taught")
     c = xs.add_parser("list", help="list recorded facts")
     c.add_argument("--json", action="store_true")
     c = xs.add_parser("remove", help="delete one fact by number")
@@ -3924,6 +4576,36 @@ def build_parser() -> argparse.ArgumentParser:
     c = ps.add_parser("skip", help="record that placement is not being run")
     c.add_argument("--reason", help="why placement is skipped")
     s.set_defaults(fn=cmd_placement)
+
+    s = sub.add_parser("changes", help="what changed in the learner's path, with the reasons")
+    s.add_argument("--since", metavar="YYYY-MM-DD", help="default: today")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_changes)
+
+    s = sub.add_parser("workspaces", help="the registry of teaching workspaces (in LEARNLOOP_HOME)")
+    ws_ = s.add_subparsers(dest="wcmd", required=True)
+    c = ws_.add_parser("list", help="every registered workspace with its mission title")
+    c.add_argument("--json", action="store_true")
+    c = ws_.add_parser("add", help="register a workspace by path")
+    c.add_argument("path")
+    c = ws_.add_parser("remove", help="unregister a workspace")
+    c.add_argument("path")
+    ws_.add_parser("prune", help="drop registered paths that no longer exist")
+    s.set_defaults(fn=cmd_workspaces)
+
+    s = sub.add_parser("today", help="across all registered workspaces: what to do, what was done, what was missed")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--line", action="store_true", help="one line for a notification; prints nothing when nothing is due")
+    s.set_defaults(fn=cmd_today)
+
+    s = sub.add_parser("notify", help="send the `today --line` summary as a notification")
+    s.add_argument("--dry-run", action="store_true", help="print what would be sent and send nothing")
+    s.set_defaults(fn=cmd_notify)
+
+    s = sub.add_parser("transcript", help="what the learner can do, across registered workspaces")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--write", action="store_true", help=f"also save the transcript as {TRANSCRIPT_FILE} in LEARNLOOP_HOME")
+    s.set_defaults(fn=cmd_transcript)
 
     s = sub.add_parser("export", help="export to Obsidian notes or an Anki TSV")
     s.add_argument("target", choices=("obsidian", "anki"))
