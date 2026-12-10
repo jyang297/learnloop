@@ -19,6 +19,8 @@ A failed delayed retrieval marks the item `DECAYED` and withdraws retention unti
 
 A cold attempt on a planned item is how placement works. Use the same commands as for any attempt: `start`, `hint`, `submit`, `grade`, `record`. If the result would make the item `independent` under the usual rules (a passing attempt, at most 1 hint, graded by the grader when one is configured), the item stops being planned. Its schedule starts and it needs retrieval prompts, since no lesson was built. Otherwise it stays `planned` and keeps the evidence, and a failed placement attempt does not count against it later. A planned item never shows `guided`. Placing out of an item does not change its prerequisites; use `assume` on those where it is fair.
 
+A probe is not a cold attempt. It is an ungraded oral question recorded with `learnloop probe record`. A probe that holds sets `assumed` on the item and on its prerequisites. It never makes an item `placed` or `independent`, and the item still needs a graded attempt to earn a level.
+
 A prerequisite is satisfied when it is `assumed`, `independent` or `mastered`. `guided` is not enough.
 
 ## Graduation

@@ -68,8 +68,13 @@ REGISTRY_FILE = "workspaces.json"
 TRANSCRIPT_FILE = "TRANSCRIPT.md"
 CONTEXT_KINDS = ("fact", "preference")
 PACES = ("on-track", "behind", "overdue")
-CHANGE_EVENTS = ("plan", "requires", "assume", "placement", "target", "source", "prepare", "add", "graduate",
-                 "misconception", "resolved")
+CHANGE_EVENTS = ("plan", "requires", "assume", "placement", "probe", "target", "source", "prepare", "add",
+                 "graduate", "misconception", "resolved")
+PROBE_RESULTS = ("holds", "partial", "missing")
+PROBE_ASSUMED = "probe: "  # an assumption written by `probe record` starts with this
+PROBE_INFERRED = "inferred from probe of "  # ... and one written by inference with this, plus the item id
+PROBE_ASSUMED_CHARS = 120  # evidence characters kept in that assumption
+PROBE_QUESTIONS = 5  # direct probes after which an agent should stop asking
 BECAUSE = " because: "  # joins a change and its reason in a journal entry's text
 START_EASE = 2.5
 MIN_EASE = 1.3
@@ -225,6 +230,15 @@ def require_because(ws: Path, because, what: str) -> None:
     """After the first lesson a change to the map must say why."""
     if lessons_started(ws) and not (because or "").strip():
         raise Fail(f"teaching has started, so {what} needs a reason: add --because \"<why the path changes>\"")
+
+
+def parse_confidence(text):
+    """The learner's stated confidence as an int 0-100, or None when not given."""
+    if text is None:
+        return None
+    if not re.fullmatch(r"\d{1,3}", str(text).strip()) or int(str(text).strip()) > 100:
+        raise Fail("--confidence must be a whole number from 0 to 100 (the learner's own stated confidence)")
+    return int(str(text).strip())
 
 
 def parse_date(text, flag: str) -> dt.date:
@@ -537,6 +551,8 @@ def next_data(state: dict, required: bool) -> dict:
         row = {"id": i, "title": it["title"], "why": it.get("why", "")}
         if is_prepared(it):
             row["prepared"] = True
+        if (it.get("probe") or {}).get("result") == "partial":
+            row["gap"] = it["probe"].get("gap", "")
         if unmet:
             blocked.append(dict(row, unmet=[{"id": r, "level": level_of(state, r, required)} for r in unmet]))
         else:
@@ -800,6 +816,181 @@ def cmd_assume(args) -> None:
     print(f"'{args.id}' assumed: {args.reason.strip()}. It counts as satisfied for prerequisites, never as mastered.")
 
 
+# ---------------------------------------------------------------------- probe
+
+def direct_probe(item: dict):
+    """The probe an agent asked about this item, or None (an inferred one is not a question asked)."""
+    p = item.get("probe")
+    return p if isinstance(p, dict) and p.get("result") in PROBE_RESULTS else None
+
+
+def transitive_requires(state: dict, item_id: str) -> set:
+    items, seen, stack = state["items"], set(), [item_id]
+    while stack:
+        for r in requires_of(items.get(stack.pop()) or {}):
+            if r in items and r not in seen:
+                seen.add(r)
+                stack.append(r)
+    return seen
+
+
+def probe_rows(state: dict) -> list:
+    """Every planned item in prerequisite order with its probe state: holds, inferred-holds, partial,
+    missing, inferred-missing (a prerequisite was probed partial or missing), assumed, or unprobed."""
+    items, rows = state["items"], []
+    for i in topo_order(state):
+        it = items[i]
+        if not is_planned(it):
+            continue
+        p = it.get("probe") or {}
+        row = {"id": i, "title": it["title"], "state": "unprobed"}
+        if p.get("result") in (*PROBE_RESULTS, "inferred-holds"):
+            row["state"] = p["result"]
+            if p.get("gap"):
+                row["gap"] = p["gap"]
+        elif it.get("assumed"):
+            row["state"] = "assumed"
+        else:
+            low = [r for r in sorted(transitive_requires(state, i)) if is_planned(items[r])
+                   and (direct_probe(items[r]) or {}).get("result") in ("partial", "missing")]
+            if low:
+                row.update(state="inferred-missing", via=low)
+        rows.append(row)
+    return rows
+
+
+def probe_next(state: dict, rows: list):
+    """The item to ask next, or None. Among undetermined items take the longest chain of prerequisites
+    made only of them (ties by id) and ask its lower middle: a `holds` settles everything below it, a
+    `partial` or `missing` everything above it."""
+    und = [r["id"] for r in rows if r["state"] == "unprobed"]  # prerequisite order
+    if not und:
+        return None
+    below = {i: [u for u in und if u in transitive_requires(state, i)] for i in und}
+    best, prev = {}, {}
+    for i in und:
+        top = max((best[u] for u in below[i]), default=0)
+        best[i] = top + 1
+        prev[i] = min((u for u in below[i] if best[u] == top), default=None)
+    end = min((i for i in und if best[i] == max(best.values())))
+    chain = []
+    while end:
+        chain.append(end)
+        end = prev[end]
+    chain.reverse()  # prerequisites first
+    return chain[(len(chain) - 1) // 2]
+
+
+def uninfer(state: dict, from_id: str) -> list:
+    """Withdraw every inference made from a probe of from_id."""
+    undone = []
+    for i, it in sorted(state["items"].items()):
+        p = it.get("probe") or {}
+        if p.get("result") == "inferred-holds" and p.get("from") == from_id:
+            it.pop("probe")
+            if it.get("assumed") == PROBE_INFERRED + from_id:
+                it.pop("assumed")
+            undone.append(i)
+    return undone
+
+
+def probe_record(ws: Path, state: dict, args) -> None:
+    item = get_item(state, args.id)
+    if not is_planned(item):
+        raise Fail(f"'{args.id}' is not planned; only a planned item can be probed")
+    evidence = args.evidence or ""
+    if not evidence.strip():
+        raise Fail("--evidence is required (what the learner said, verbatim)")
+    gap = " ".join((args.gap or "").split())
+    if args.result == "holds" and gap:
+        raise Fail("--gap is for partial or missing: a holds probe has nothing missing")
+    if args.result == "partial" and not gap:
+        raise Fail("--gap is required for partial (what is missing)")
+    confidence = parse_confidence(args.confidence)
+    probe = {"result": args.result, "evidence": evidence, "date": today().isoformat()}
+    if gap:
+        probe["gap"] = gap
+    if confidence is not None:
+        probe["confidence"] = confidence
+    withdrawn = uninfer(state, args.id)
+    item["probe"] = probe
+    reason = item.get("assumed") or ""
+    ours = reason.startswith((PROBE_ASSUMED, PROBE_INFERRED))  # a manual assumption is kept
+    inferred = []
+    if args.result == "holds":
+        if not reason or ours:
+            item["assumed"] = PROBE_ASSUMED + " ".join(evidence.split())[:PROBE_ASSUMED_CHARS]
+        for r in sorted(transitive_requires(state, args.id)):
+            pre = state["items"][r]
+            if is_planned(pre) and not pre.get("assumed") and not direct_probe(pre):
+                pre["assumed"] = PROBE_INFERRED + args.id
+                pre["probe"] = {"result": "inferred-holds", "from": args.id, "date": probe["date"]}
+                inferred.append(r)
+    elif ours:
+        item.pop("assumed")
+    save(ws, state)
+    journal(ws, "probe", args.id, f"{args.result}: {evidence[:80]}")
+    print(f"probed '{args.id}': {args.result}" + (f", missing: {gap}" if gap else ""))
+    if withdrawn:
+        print(f"  withdrew the inference on: {', '.join(withdrawn)}")
+    if inferred:
+        print(f"  inferred holds for its prerequisites: {', '.join(inferred)}")
+    print("next: learnloop probe")
+
+
+def probe_clear(ws: Path, state: dict, args) -> None:
+    item = get_item(state, args.id)
+    if not item.get("probe"):
+        print(f"'{args.id}' has no probe")
+        return
+    item.pop("probe")
+    if (item.get("assumed") or "").startswith((PROBE_ASSUMED, PROBE_INFERRED)):
+        item.pop("assumed")
+    undone = uninfer(state, args.id)
+    save(ws, state)
+    journal(ws, "probe", args.id, "cleared")
+    print(f"probe of '{args.id}' cleared" + (f"; inference withdrawn from {', '.join(undone)}" if undone else ""))
+
+
+def probe_status(ws: Path, state: dict, args) -> None:
+    rows = probe_rows(state)
+    asked = sum(1 for it in state["items"].values() if direct_probe(it))
+    nxt = probe_next(state, rows)
+    frontier = []
+    if rows and nxt is None:
+        frontier = [{"id": r["id"], "title": r["title"], **({"gap": r["gap"]} if r.get("gap") else {})}
+                    for r in next_data(state, grader_required(ws))["ready"]]
+    if args.json:
+        print(json.dumps({"items": rows, "asked": asked, "next": (
+            {"id": nxt, "title": state["items"][nxt]["title"]} if nxt else None),
+            "complete": bool(rows) and nxt is None, "start_teaching_at": frontier},
+            indent=2, ensure_ascii=False))
+        return
+    if not rows:
+        print("nothing is planned, so there is nothing to probe")
+        return
+    for r in rows:
+        extra = (f" (missing: {r['gap']})" if r.get("gap") and r["state"] == "partial"
+                 else f" (needs {', '.join(r['via'])})" if r.get("via") else "")
+        print(f"- {r['id']}: {r['title']}: {r['state']}{extra}")
+    print(f"questions asked: {asked} (stop at about {PROBE_QUESTIONS})")
+    if nxt:
+        print(f"ask next: {nxt} ({state['items'][nxt]['title']})")
+        return
+    print("probe complete")
+    print("start teaching at:")
+    for f in frontier:
+        print(f"- {f['id']}: {f['title']}" + (f" (start from: {f['gap']})" if f.get("gap") else ""))
+    if not frontier:
+        print("nothing is ready: see `learnloop next`")
+
+
+def cmd_probe(args) -> None:
+    ws = find_workspace(Path.cwd())
+    state = load(ws)
+    {"record": probe_record, "clear": probe_clear}.get(args.qcmd, probe_status)(ws, state, args)
+
+
 def cmd_prompt(args) -> None:
     ws = find_workspace(Path.cwd())
     state = load(ws)
@@ -981,6 +1172,7 @@ def cmd_start(args) -> None:
                                  "note": note, "answer": open_att.get("answer", ""),
                                  "graded_by": grading["by"], "verdict": "fail",
                                  "reasons": grading["reasons"]})
+        item["evidence"][-1].update({k: open_att[k] for k in ("thinking", "confidence") if k in open_att})
         if open_att.get("variant_of") and kind == "retrieval":
             item["evidence"][-1].update(prompt_index=open_att["variant_of"], variant=True)
             if open_att.get("misconception"):
@@ -1091,6 +1283,7 @@ def cmd_record(args) -> None:
     graded_by = grading["by"] if grading and not overridden else "teacher"
     evidence = {"date": on.isoformat(), "kind": kind, "grade": args.grade, "hints": hints,
                 "note": note, "answer": (att or {}).get("answer", ""), "graded_by": graded_by}
+    evidence.update({k: att[k] for k in ("thinking", "confidence") if att and k in att})
     if grading:
         evidence["verdict"] = grading["verdict"]
         evidence["reasons"] = grading["reasons"]
@@ -1166,11 +1359,18 @@ def cmd_submit(args) -> None:
         answer = sys.stdin.read()
     if not answer.strip():
         raise Fail("the answer is empty; nothing was stored")
+    confidence = parse_confidence(args.confidence)
     replaced = bool(att.get("answer")) or bool(att.get("grading"))
     after_fail = (att.get("grading") or {}).get("verdict") == "fail"
     if after_fail:
         att["hints"].append(RESUBMIT_NOTE)
     att["answer"] = answer
+    att.pop("thinking", None)
+    att.pop("confidence", None)
+    if (args.thinking or "").strip():
+        att["thinking"] = args.thinking
+    if confidence is not None:
+        att["confidence"] = confidence
     att.pop("grading", None)
     save(ws, state)
     if after_fail:
@@ -1555,6 +1755,10 @@ def cmd_repair(args) -> None:
             out.append("the prompt asked was not recorded")
         if last.get("answer"):
             out += ["learner's answer, verbatim:", last["answer"]]
+        if last.get("thinking"):
+            out += ["learner's reasoning, verbatim:", last["thinking"]]
+        if last.get("confidence") is not None:
+            out.append(f"stated confidence: {last['confidence']}%")
         out.append("")
     open_misc = [m for m in item.get("misconceptions", []) if not m["resolved"]]
     out.append("## Open misconceptions")
@@ -1614,7 +1818,8 @@ def cmd_next(args) -> None:
     for r in data["ready"]:
         why = f" - {r['why']}" if r["why"] else ""
         mark = " [planned, lesson prepared]" if r.get("prepared") else ""
-        out.append(f"- {r['id']}: {r['title']} (unlocks {r['unlocks']}){mark}{why}; {sources_phrase(r['sources'])}")
+        gap = f"; start from: {r['gap']}" if r.get("gap") else ""
+        out.append(f"- {r['id']}: {r['title']} (unlocks {r['unlocks']}){mark}{why}{gap}; {sources_phrase(r['sources'])}")
     if not data["ready"]:
         out.append("none")
     out += ["", "## Blocked"]
@@ -1709,7 +1914,8 @@ def cmd_resume(args) -> None:
     required = grader_required(ws)
     register_workspace(ws)
     closed = close_stale_attempts(ws, state, on)
-    out = [f"Stage: {stage_data(ws, state)['stage']}"] + closed
+    stage = stage_data(ws, state)["stage"]
+    out = [f"Stage: {stage}"] + closed
     out += [f"# learnloop resume ({on})", f"workspace: {ws}", ""]
 
     mission = mission_summary(ws)
@@ -1780,6 +1986,8 @@ def cmd_resume(args) -> None:
 
     nxt = next_data(state, required)
     out.append("## Next to teach")
+    if stage == "cold-start" and any(is_planned(it) for it in items.values()):
+        out.append("Placement is open: find where understanding ends with `learnloop probe` before teaching.")
     if nxt["repair"]:
         out.append("Repair first:")
         out += [f"- {r['id']}: {r['title']} ({r['why']}){repair_hint(state, r['id'])}" for r in nxt["repair"]]
@@ -1788,7 +1996,8 @@ def cmd_resume(args) -> None:
         out += [assess_line(r) for r in nxt["assess"]]
     if nxt["ready"]:
         out += [f"- {r['id']}: {r['title']}" + (" [planned, lesson prepared]" if r.get("prepared") else "")
-                + (f" - {r['why']}" if r["why"] else "") for r in nxt["ready"][:3]]
+                + (f" - {r['why']}" if r["why"] else "") + (f" (start from: {r['gap']})" if r.get("gap") else "")
+                for r in nxt["ready"][:3]]
     elif nxt["empty"]:
         if not nxt["repair"] and not nxt["assess"]:
             out.append("The map is empty. Propose one from the mission with `learnloop plan`.")
@@ -2332,7 +2541,8 @@ def cmd_graduate(args) -> int:
 def placement_settled(ws: Path, state: dict) -> bool:
     if "placement_skipped" in load_config(ws):
         return True
-    return any(it["evidence"] or it.get("assumed") or not is_planned(it) for it in state["items"].values())
+    return any(it["evidence"] or it.get("assumed") or direct_probe(it) or not is_planned(it)
+               for it in state["items"].values())
 
 
 def cmd_placement(args) -> None:
@@ -2361,7 +2571,7 @@ def stage_data(ws: Path, state: dict) -> dict:
         (bool(state["items"]), "the map has items", "the map has no items",
          "propose a map and register it with `learnloop plan <id> --title ..`"),
         (placement_settled(ws, state), "placement is settled", "placement is not settled",
-         "run a cold task on the most advanced claimed item (`learnloop start`), or "
+         "run `learnloop probe` and ask the item it names, or give a cold task (`learnloop start`), or "
          "`learnloop placement skip --reason \"..\"`"),
     ]
     base["checklist"] = [{"done": d, "text": ok if d else bad, "action": None if d else act}
@@ -3639,6 +3849,16 @@ def variation_data(items: dict) -> dict:
             "variant_failed_after_stored_pass": slipped}
 
 
+def calibration_data(state: dict) -> dict:
+    """Stated confidence against outcome. Only evidence the learner gave a confidence for counts."""
+    rated = [(i, e) for i, it in sorted(state["items"].items()) for e in it["evidence"]
+             if e.get("confidence") is not None]
+    return {"answers": len(rated),
+            "confident_and_wrong": [{"item": i, "date": e["date"], "confidence": e["confidence"]}
+                                    for i, e in rated if e["confidence"] >= 80 and not is_pass(e)],
+            "unsure_and_right": sum(1 for _, e in rated if e["confidence"] <= 40 and is_pass(e))}
+
+
 def stats_data(state: dict, required: bool, on: dt.date) -> dict:
     items = {i: it for i, it in state["items"].items() if not is_planned(it)}
 
@@ -3691,6 +3911,7 @@ def stats_data(state: dict, required: bool, on: dt.date) -> dict:
         "levels": level_counts(levels),
         "item_count": len(levels),
         "attention": attention_rows(state, required, on),
+        "calibration": calibration_data(state),
     }
 
 
@@ -3729,6 +3950,14 @@ def cmd_stats(args) -> None:
     slipped = var["variant_failed_after_stored_pass"]
     print(f"Latest variant failed after passing stored prompts: {', '.join(slipped) if slipped else 'none'}"
           + (f" ({len(slipped)})" if slipped else ""))
+    cal = data["calibration"]
+    if cal["answers"]:
+        wrong = cal["confident_and_wrong"]
+        print("\n## Calibration")
+        print(f"Answers with a stated confidence: {cal['answers']}")
+        print("Confident (80+) and wrong: "
+              + (", ".join(f"{w['item']} ({w['date']})" for w in wrong) if wrong else "none"))
+        print(f"Unsure (40 or less) and right: {cal['unsure_and_right']}")
     print("\n## Needs attention")
     for r in data["attention"]:
         print(f"- {r['id']}: {r['reason']} ({r['detail']}). Suggest: {r['suggestion']}.")
@@ -3780,7 +4009,9 @@ def retro_placement(state: dict) -> dict:
             first = first_of_kind(it, "independent")
             if first and is_pass(first) and first["hints"] == 0:
                 easy.append(i)
-    return {"placed_out_then_failed": failed, "could_have_been_placed_out": easy}
+    probes = [(it.get("probe") or {}).get("result") for it in items.values()]
+    return {"placed_out_then_failed": failed, "could_have_been_placed_out": easy,
+            "probed": {r: probes.count(r) for r in PROBE_RESULTS}, "inferred_holds": probes.count("inferred-holds")}
 
 
 def retro_sources(ws: Path, state: dict) -> dict:
@@ -3874,12 +4105,17 @@ def retro_text(d: dict) -> str:
                 f"added after the first lesson ({m['first_lesson'] or 'none yet'}): {ids(m['added_after_first_lesson'])}"]
     pl = d["placement"]
     out += ["", "## Placement"]
-    if not (pl["placed_out_then_failed"] or pl["could_have_been_placed_out"] or m["placed_out"]):
+    probed = sum(pl["probed"].values())
+    if not (pl["placed_out_then_failed"] or pl["could_have_been_placed_out"] or m["placed_out"] or probed
+            or pl["inferred_holds"]):
         out.append("none")
     else:
         out += [f"placed out, then failed a retrieval: {ids(pl['placed_out_then_failed'])}",
                 f"could have been placed out (first independent attempt passed with no hints): "
                 f"{ids(pl['could_have_been_placed_out'])}"]
+        if probed or pl["inferred_holds"]:
+            out.append(f"probed: {probed} ({', '.join(f'{n} {r}' for r, n in pl['probed'].items())}); "
+                       f"inferred holds: {pl['inferred_holds']}")
     sr = d["sources"]
     out += ["", "## Sources"]
     if not sr["sources"] and not any(sr["lessons"].values()):
@@ -3944,6 +4180,8 @@ def change_of(e: dict):
     body, reason = split_reason(text)
     if ev == "assume":
         return (f"assume cleared on {item}", None) if body == "cleared" else (f"assumed {item}", body or None)
+    if ev == "probe":
+        return (f"probe cleared on {item}", None) if body == "cleared" else (f"probed {item}: {body}", None)
     if ev == "placement":
         return "placement skipped", (body.partition("skipped: ")[2] or None)
     if ev == "graduate":
@@ -4368,6 +4606,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--clear", action="store_true", help="remove the assumption")
     s.set_defaults(fn=cmd_assume)
 
+    s = sub.add_parser("probe", help="find where understanding ends before teaching: quick oral questions, ungraded")
+    s.add_argument("--json", action="store_true")
+    qs = s.add_subparsers(dest="qcmd")
+    c = qs.add_parser("status", help="every planned item's probe state and the next question (the default)")
+    c.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    c = qs.add_parser("record", help="record what the learner said to one probe question")
+    c.add_argument("id")
+    c.add_argument("--result", required=True, choices=PROBE_RESULTS)
+    c.add_argument("--evidence", help="what the learner said, verbatim")
+    c.add_argument("--gap", help="what is missing (required for partial)")
+    c.add_argument("--confidence", help="the learner's own stated confidence, 0-100")
+    c = qs.add_parser("clear", help="remove a probe and the inferences made from it")
+    c.add_argument("id")
+    s.set_defaults(fn=cmd_probe)
+
     s = sub.add_parser("next", help="what to teach next: repair, ready, blocked")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_next)
@@ -4437,6 +4690,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("id")
     s.add_argument("--answer", help="the answer text (default: stdin)")
     s.add_argument("--answer-file", help="read the answer from this file")
+    s.add_argument("--thinking", help="the learner's reasoning in their own words, verbatim (the grader never sees it)")
+    s.add_argument("--confidence", help="the learner's own stated confidence, 0-100 (the grader never sees it)")
     s.set_defaults(fn=cmd_submit)
 
     s = sub.add_parser("grade", help="have an isolated grader judge the submitted answer")

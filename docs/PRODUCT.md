@@ -41,6 +41,7 @@ A session never picks its stage. The stage is derived from the workspace:
 | Source tiering | One decision per source on whether lessons may lean on it | built | Tier changes after the first lesson; lessons rewritten because a tier was wrong | Propose tiers in one batch, with one sentence each |
 | Decomposition | A map of 8 to 20 items, each one short lesson, with prerequisites | built | Map edits after teaching starts; items never taught; items with no source; items that serve no target (`learnloop retro` and `source coverage` report these) | Items link to the target they serve (`learnloop target link`) and to the sources that cover them (`--sources`, `learnloop source link`). The link stops at the source, not at its paragraphs. After the first lesson, `plan`, `requires` and `target link` need `--because`; `learnloop changes` lists each change with its reason and `resume` repeats the last session's, so the learner is told what changed in their path and why |
 | Placement | The real starting point, in three to five cold tasks | built | Placed-out items that later fail a retrieval; lessons passed first time with no hints | Start from the most advanced claimed item and move down on failure |
+| Probe | Where the learner's understanding ends, found with about five oral questions before any teaching | built | Probe questions asked per workspace; items probed as holds that are later found weak | Bisection order: `learnloop probe` asks the middle of the longest chain of undetermined items, so a `holds` settles what is below and a `partial` or `missing` settles what is above |
 
 **Coupling inside the stage.** Decomposition reads the mission's criteria and the ingested sources. Placement reads the map. Intake, Learner context and Decomposition can run as one conversation.
 
@@ -57,7 +58,7 @@ A session never picks its stage. The stage is derived from the workspace:
 | Selection | The next item is the one that unblocks the most | built | Sessions where the agent taught something `next` did not offer | Repair first, then ready items by unlock count |
 | Lesson production | The source teaches; the lesson guides | built | Authored words per lesson; share of guide lessons; unsupported claims at first verify; invented learner facts | Guide mode, lint and verify are built. The example rule is built into lint: an example uses recorded learner facts, a stated hypothetical, or the source's example |
 | Lesson stock | Lessons can be prepared ahead and delivered later | built | Time from session start to the lesson | `learnloop prepare` stores the lesson path and prompts on a planned item. `add` uses them |
-| Assessment | Evidence that the teacher did not grade alone | built | Grader overrides; attempts recorded without `start` | Rubric fixed before the answer. Resubmission after a fail counts as a hint |
+| Assessment | Evidence that the teacher did not grade alone | built | Grader overrides; attempts recorded without `start` | Rubric fixed before the answer. Resubmission after a fail counts as a hint. The learner's own reasoning and stated confidence ride with the evidence but never reach the grader |
 | Misconception tracking | A wrong belief blocks mastery until behaviour shows it is gone | built | Misconceptions resolved without observed evidence | Practice tasks built so that the belief gives a wrong answer |
 | Registration | The item, its lesson and two to four production prompts are stored | built | Prompts answerable by recognition | Lint the prompts, not only the lesson |
 
@@ -92,7 +93,7 @@ A session never picks its stage. The stage is derived from the workspace:
 |---|---|---|---|---|
 | Gates | `mastered` means independent, transferred and retained | built | Mastered items that later decay | Derived from evidence on every call |
 | Target graduation | Each target is shown met, or shown not met | built | Targets with no linked item; targets met on paper that the learner cannot do; items that slipped after graduation | `learnloop target` and `graduate`. One optional capstone task per target, graded independently. `graduations/<id>.md` holds the evidence and says whether the target's deadline was met. A target with a deadline reports its pace (one item a day assumed) as on-track, behind or overdue in `target list`, `stage`, `next` and `today` |
-| Outcome report | Honest numbers on what happened | built | | `stats`. Its first-attempt rate counts taught items only; placed-out items are reported as a separate count |
+| Outcome report | Honest numbers on what happened | built | | `stats`. Its first-attempt rate counts taught items only; placed-out items are reported as a separate count. A calibration section lists answers the learner was sure of and got wrong |
 | Export | Notes and cards outside the workspace | built | Exports the learner opens again | Obsidian and Anki. `learnloop transcript` lists what the learner can do across all registered workspaces: graduated targets with their evidence counts, then what is in progress. `--write` saves `TRANSCRIPT.md` |
 | Maintenance | Retention after graduation at a much lower cost | built | Retention at 90 days | Items whose targets are all graduated wait at least `maintenance-interval` days (default 30) after a passing review. Graduating pushes them out at once. Mission-critical selection is not built |
 | Retrospective | The next workspace starts better | built | | `learnloop retro [--write]` reports unused items, source use, placement errors, assessment, review and graduation times |
@@ -122,5 +123,7 @@ Done: targets, `graduate`, learner context, `prepare`, `learnloop stage`, the Re
 A 15-turn run in pi, each turn a fresh session with a model-played learner, covered cold start from one sentence, a graded independent pass, prompt rotation across reviews, a failed review marking the item DECAYED, repair, recovery, a misconception recorded and resolved, graduation by the learner's decision, the retrospective and maintenance.
 
 Covered only by the test suite: variant reviews (the simulated learner never passed two reviews in a row), graduation of a target that is `ready`, the daily cap, and placement.
+
+Probe and think-aloud (reasoning and confidence on attempts) are covered only by the test suite.
 
 Seen in that run and left as is: the grader fails a review answer that omits one point of the reference answer, so retention rates read low. The teacher can record `hard` with `--override` when the omission is a slip.

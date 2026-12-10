@@ -10,7 +10,7 @@ A learning pipeline that runs in any coding agent: pi, Codex CLI, opencode, Clau
 | Export | Obsidian notes for proven items, Anki TSV for retrieval prompts | `learnloop export` |
 | Session memory | Journals events as they happen and rebuilds a briefing from files, so compaction or a crashed session loses nothing | `learnloop resume`, `start`, `hint`, `log` |
 | Independent grading | A fresh, isolated model process judges the learner's verbatim answer against a rubric fixed before they answered, so the teacher does not grade its own lesson | `learnloop submit`, `grade`, `config` |
-| Competency map | Lays out what the mission requires and in what order, finds where the learner already is (placement), and says what is ready to teach | `learnloop plan`, `requires`, `assume`, `next`, `map` |
+| Competency map | Lays out what the mission requires and in what order, finds where the learner already is (placement), and says what is ready to teach | `learnloop plan`, `requires`, `assume`, `probe`, `next`, `map` |
 | Targets and graduation | One target per thing the learner wants to be able to do, graduated one at a time against evidence, with an optional capstone task | `learnloop target`, `graduate` |
 | Learner context | Facts the learner stated, so lessons assert nothing about the learner that is not recorded | `learnloop context`, `lint` |
 | Prepared lessons | A lesson and its prompts written ahead and delivered later | `learnloop prepare`, `add` |
@@ -89,6 +89,7 @@ learnloop graduate      # report on every target; `graduate <id>` graduates a re
 learnloop retro         # how the workspace went (--write saves RETRO.md)
 learnloop context list  # facts the learner stated (context add "<fact>", context remove <n>)
 learnloop placement skip --reason ".."  # record that placement is not being run
+learnloop probe      # where the learner's understanding ends, and the next question to ask (probe record, probe clear)
 learnloop changes    # what changed in the learner's path since a date, with the reasons (--since YYYY-MM-DD)
 learnloop today      # across all workspaces: due, done, missed, behind (--line, --json)
 learnloop notify     # send that summary as a notification (--dry-run)
@@ -205,6 +206,8 @@ adapters/tests/                 python3 -m unittest discover -s adapters/tests (
 - `requires` and `plan` refuse unknown ids, self reference and cycles.
 - A cold attempt on a planned item is placement. It leaves the map only when the result would be `independent` under the usual hint and grader rules; a failed attempt keeps its evidence and does not count against the item.
 - `assume` is only for planned items. An assumed item is never reported as mastered.
+- `probe` is an ungraded oral question on a planned item. `probe record` stores what the learner said; `holds` assumes the item and its planned prerequisites, `partial` and `missing` leave it planned and make its unprobed dependents `inferred-missing` in the display. `probe` names the next item to ask by bisection and says `probe complete` when nothing is undetermined. A probe never places an item out.
+- `submit` takes `--thinking` and `--confidence` (0-100). They are stored with the attempt and the evidence and never reach the grader. `stats` prints a calibration section when any evidence has a confidence.
 - A target links items, a required level (`independent` or `mastered`) and an optional capstone item. It is `open` until every linked item meets the level, none is `DECAYED` and the capstone is `independent` or `mastered`; then `ready`; `graduate <id>` makes it `graduated` and writes `graduations/<id>.md`. A graduated target never reverts: items that fall below the level are reported as slipped.
 - Items in maintenance (linked to at least one target, every target graduated) wait at least `maintenance-interval` days (default 30) after a passing review. `graduate <id>` pushes the items that have passed a retrieval out to that interval at once, except decayed ones. `due` lists them after the other items and marks them `(maintenance)`.
 - After the first lesson has been delivered, `plan`, `requires` and `target link` (when it changes items, level, capstone or deadline) need `--because "<reason>"`. The reason is stored in the journal, `changes` lists it, and `resume` repeats the last session's changes.
@@ -215,7 +218,7 @@ adapters/tests/                 python3 -m unittest discover -s adapters/tests (
 - An item records the sources that cover it (`sources` on the item). `source coverage` lists the items with no linked source of a qualifying tier, and `next` shows each ready item's sources.
 - `prepare` stores a lesson and prompts on a planned item without changing its level. `add` uses them when no `--lesson` or `--q` is given and then removes them.
 - Every `section.example` in a lesson declares `data-scenario`. `learner` needs `data-context` ids that exist in `state/context.json`, `source` needs a `sources/<slug>.md ¶N` reference, and `hypothetical` must not say "your", "you're" or "you are" (lint checks 25 to 28).
-- `learnloop stage` derives `cold-start` (no `MISSION.md`, no items, or placement not settled), then `review`, `continue`, `graduate` or `maintain`. Placement is settled by any evidence, an assumed or taught item, or `placement skip`.
+- `learnloop stage` derives `cold-start` (no `MISSION.md`, no items, or placement not settled), then `review`, `continue`, `graduate` or `maintain`. Placement is settled by any evidence, an assumed or taught item, a probe, or `placement skip`.
 - A source has a tier: `official`, `canonical`, `practitioner` or `unvetted` (the default at ingest). A qualifying tier needs a stated reason and sets `trust: reviewed`. Files with no tier count as `practitioner` if `trust: reviewed`, and as `unvetted` otherwise. `source tier` rewrites only the front matter.
 - A lesson declares `data-mode`. A guide must name a qualifying source, send the learner to it (`section.read-first` with an external link, a `.time` and at least two `.look-for` questions), end in `section.practice`, and keep its own prose to 150 words and the whole lesson to 600. An authored lesson must state its gap, and three or more references to `official` or `canonical` sources make it an error.
 - A `blockquote` with `cite="sources/<slug>.md ¶N"` must be verbatim from that paragraph. Quotations over 40 words, or more than three in a lesson, warn. A list of stock phrases (hedging about proof, throat clearing, a lesson narrating itself, empty emphasis) is an error in prose.
